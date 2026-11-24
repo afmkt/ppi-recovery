@@ -110,3 +110,34 @@ def test_sleep_window_uses_longest_sleep_record():
     # The main night's window (01:00 -> 10:00), not the nap's (11:00 -> 12:00).
     assert (bed.hour, bed.minute) == (1, 0)
     assert (wake.hour, wake.minute) == (10, 0)
+
+
+# The default sleep_status targets the latest DailySummary, which is usually an
+# in-progress current day whose night hasn't completed — so its "night" has no
+# Sleep record (the just-finished night folds to the previous date). The card
+# must carry the most recent completed night's duration forward instead of
+# blanking out, while quality/recovery still come from that day's own summary.
+CARRIED = {
+    "time": datetime(2026, 11, 24, 6, 0),  # just-finished night -> night_key 11-23
+    "sleep_onset_time": 25200,  # bed 05:00
+    "awake_time": 3600,  # wake 05:00
+    "light_sleep_period": 4 * 3600,
+    "deep_sleep_period": 4 * 3600,
+    "other_sleep_period": 0,  # total 8h0m
+}
+
+
+def test_sleep_status_carries_last_night_when_target_day_has_no_record():
+    did = _seed_device("SL:00:00:00:00:04")
+    # Only a just-finished night (keyed to 11-23); nothing for the 11-24 night.
+    _seed_sleep(did, **CARRIED)
+    # The latest (default) summary is the in-progress 11-24 day.
+    _seed_summary(did, date(2026, 11, 24))
+    r = client.get("/devices/SL:00:00:00:00:04/sleep_status")
+    assert r.status_code == 200
+    data = r.json()["data"]
+    # Duration carries the 8h last night forward...
+    assert data["sleepDuration"] == "8小时0分钟"
+    # ...while quality/recovery still come from the 11-24 summary, not 11-23.
+    assert data["sleepQuality"] == 100
+    assert data["recoverySleepDuration"] == "4小时0分"

@@ -279,12 +279,17 @@ async def get_sleep_status(
     Reads the precomputed ``DailySummary`` for the day (latest when ``date`` is
     omitted). ``totalSleep`` / ``sleepProgress`` / ``sleepQuality`` are all
     ``healthStatus.sleep`` (``DailySummary.sleep_quality``; spec 备注).
-    ``sleepDuration`` is the target night's total sleep (``Sleep`` record);
-    ``suggestedSleepDuration`` is ``max(8h, avg + std)`` over the trailing 7-day
-    sleep durations; the ``recoverySleep*`` / ``avgRecoverySleep*`` fields come
-    from the day's and 7-day-window ``recovery_sleep_percentage`` /
-    ``recovery_sleep_duration_min``. A missing device / day yields a zeroed
-    payload (``BoomResponse`` carries no error field).
+    ``sleepDuration`` is the target night's total sleep (``Sleep`` record); when
+    that night has no record yet — e.g. the default latest ``DailySummary`` is
+    an in-progress current day whose night hasn't completed, so the just-finished
+    night is keyed to the previous date — it carries the most recent completed
+    night forward (the same last-known behaviour as the suggested / recovery
+    fields), so the card never blanks out. ``suggestedSleepDuration`` is
+    ``max(8h, avg + std)`` over the trailing 7-day sleep durations; the
+    ``recoverySleep*`` / ``avgRecoverySleep*`` fields come from the day's and
+    7-day-window ``recovery_sleep_percentage`` / ``recovery_sleep_duration_min``.
+    A missing device / day yields a zeroed payload (``BoomResponse`` carries no
+    error field).
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
@@ -315,6 +320,14 @@ async def get_sleep_status(
     )
     durations = [_sleep_duration_hours(r) for r in recs.values()]
     target_rec = recs.get(day)
+
+    # The target day is usually the latest ``DailySummary`` — an in-progress
+    # current day whose night hasn't completed, so it has no ``Sleep`` record
+    # (the just-finished night is keyed to the previous date). Carry the most
+    # recent completed night forward, matching the carry-forward used for the
+    # suggested / recovery fields below, instead of leaving the duration blank.
+    if target_rec is None and recs:
+        target_rec = recs[max(recs)]
 
     sleep_duration = ""
     if target_rec is not None:
