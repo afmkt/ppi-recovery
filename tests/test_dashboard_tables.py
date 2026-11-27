@@ -720,6 +720,47 @@ def test_charts_render_placeholder_on_empty_data(cols, helper):
     assert isinstance(json, str) and len(json) > 0
 
 
+def test_window_ribbon_chart_shows_band_for_all_invalid_window():
+    """An all-invalid window (rows exist, none scored) renders the gray 'no LF/HF'
+    band with a window count, not a blank chart, and still serializes."""
+    df = pd.DataFrame(
+        {
+            "window_mid_h": [8.7, 9.0, 9.2],
+            "state": ["INVALID", "INVALID", "INVALID"],
+            "lf_hf": [None, None, None],
+            "valid_ratio": [0.1, 0.2, 0.0],
+        }
+    )
+    chart = m.window_ribbon_chart(df)
+    json = chart.to_json(allow_nan=False)
+    assert isinstance(json, str) and len(json) > 0
+    assert "no LF/HF" in json
+    assert "3 invalid windows" in json  # plural count
+
+
+def test_window_ribbon_chart_band_singular_count():
+    """A single all-invalid window reads '1 invalid window' (no plural)."""
+    df = pd.DataFrame({"window_mid_h": [9.0], "state": ["INVALID"], "lf_hf": [None]})
+    json = m.window_ribbon_chart(df).to_json(allow_nan=False)
+    assert "1 invalid window" in json
+    assert "invalid windows" not in json
+
+
+def test_window_ribbon_chart_valid_stays_top_level_line():
+    """A window with any valid LF/HF stays a top-level line chart (the state
+    normalization path is untouched by the all-invalid band branch)."""
+    df = pd.DataFrame(
+        {
+            "window_mid_h": [1.0, 2.0, 3.0],
+            "lf_hf": [0.5, 0.6, 0.55],
+            "state": ["PARASYMPATHETIC", "TRANSITION", "SYMPATHETIC"],
+        }
+    )
+    chart = m.window_ribbon_chart(df)
+    spec = chart.to_dict()
+    assert "encoding" in spec  # top-level line chart, not a layered band
+
+
 def test_rmssd_segment_chart_normalizes_trend_case():
     # Regression: the DB stores TrendType as the enum *name* (uppercase, e.g.
     # "RISING"); the color scale fixes a lowercase domain. Without lowercasing,

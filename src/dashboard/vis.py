@@ -219,8 +219,10 @@ def window_panel(mo, pd, query, get_device, now, window, m):
         _last_lfhf = m.last_lfhf_time(query, _id)
         _caption = m.window_ribbon_caption(_df, _lower, _upper, _last_lfhf)
         _items = [mo.md(_caption)]
-        if m.window_ribbon_has_data(_df):
-            _items.append(m.window_ribbon_chart(_df))
+        # Always render the ribbon: an all-invalid window shows its x-span as a
+        # gray "no LF/HF" band (window_ribbon_chart), so the panel never
+        # collapses to caption + table when nothing in the window is scored.
+        _items.append(m.window_ribbon_chart(_df))
         _table = mo.ui.table(
             _df,
             page_size=100,

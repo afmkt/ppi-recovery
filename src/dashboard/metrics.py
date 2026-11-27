@@ -1018,7 +1018,14 @@ def ppi_clean_chart(df: pd.DataFrame) -> alt.Chart:
 
 
 def window_ribbon_chart(df: pd.DataFrame) -> alt.Chart:
-    """Autonomic ribbon: LF/HF vs hour-from-night-start, colored by state."""
+    """Autonomic ribbon: LF/HF vs hour-from-night-start, colored by state.
+
+    The x-span (the timeline) is always rendered: when the window holds no
+    valid LF/HF point, the empty span is shown as a faint gray "no LF/HF" band
+    with a window count, so an all-invalid window reads as "windows exist, just
+    none scored" instead of a blank chart. Valid LF/HF points are drawn as the
+    (top-level) line, colored by state.
+    """
     if df is None or df.empty:
         return _empty(line=True, title="Window ribbon — no LF/HF rows")
     # Cap the plotted points (see ALT_MAX_ROWS): a wide window holds thousands of
@@ -1027,8 +1034,14 @@ def window_ribbon_chart(df: pd.DataFrame) -> alt.Chart:
     d = _window_sample(df, ALT_MAX_ROWS).copy()
     d["window_mid_h"] = pd.to_numeric(d.get("window_mid_h"), errors="coerce")
     d = d.dropna(subset=["window_mid_h"])
-    if "lf_hf" not in d.columns or not d["lf_hf"].notna().any():
+    if d.empty:
         return _empty(line=True, title="Window ribbon — no LF/HF rows")
+    if "lf_hf" not in d.columns or not d["lf_hf"].notna().any():
+        # No scored LF/HF in the window: render the empty span as a gray "no
+        # LF/HF" band with a window count, so the timeline stays visible and the
+        # chart is never hidden for an all-invalid window.
+        n_invalid = len(d) if "lf_hf" not in d.columns else int(d["lf_hf"].isna().sum())
+        return _window_ribbon_band(d, n_invalid)
     d = d[d["lf_hf"].notna()]
     # The color scale below fixes a lowercase domain (the WindowState enum
     # *values*), but the DB stores ``state`` as the enum *name* (uppercase —
@@ -1054,6 +1067,53 @@ def window_ribbon_chart(df: pd.DataFrame) -> alt.Chart:
             ),
         )
         .properties(width=560, height=180, title="Window ribbon — LF/HF by state")
+    )
+
+
+def _window_ribbon_band(d: pd.DataFrame, n_invalid: int) -> alt.Chart:
+    """Gray "no LF/HF" band across an all-invalid window's x-span, with a count
+    label, so the timeline stays visible when no window carries an ``lf_hf``.
+
+    ``d`` is the (downsampled, ``window_mid_h``-kept) frame; ``n_invalid`` is the
+    number of windows it holds. The band fills the x-span ``[min, max]`` over a
+    fixed LF/HF axis so the chart renders even with zero scored points.
+    """
+    x_min = float(d["window_mid_h"].min())
+    x_max = float(d["window_mid_h"].max())
+    if x_max <= x_min:
+        x_max = x_min + 1.0
+    label = f"no LF/HF — {n_invalid} invalid window" + ("s" if n_invalid != 1 else "")
+    row = {
+        "x_lo": x_min,
+        "x_hi": x_max,
+        "x_mid": (x_min + x_max) / 2.0,
+        "y_lo": 0.0,
+        "y_hi": 1.0,
+        "y_mid": 0.5,
+        "label": label,
+    }
+    frame = pd.DataFrame([row])
+    band = (
+        alt.Chart(frame)
+        .mark_rect(color="#c8c8c8", opacity=0.3)
+        .encode(
+            x=alt.X("x_lo:Q", title="hour from night start"),
+            x2="x_hi",
+            y=alt.Y("y_lo:Q", title="LF/HF", scale=alt.Scale(domain=[0.0, 1.0])),
+            y2="y_hi",
+        )
+    )
+    text = (
+        alt.Chart(frame)
+        .mark_text(color="#444444", fontSize=11, baseline="middle")
+        .encode(
+            text=alt.Text("label"),
+            x=alt.X("x_mid:Q"),
+            y=alt.Y("y_mid:Q", scale=alt.Scale(domain=[0.0, 1.0])),
+        )
+    )
+    return (band + text).properties(
+        width=560, height=180, title="Window ribbon — LF/HF by state (no valid windows)"
     )
 
 
