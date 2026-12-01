@@ -15,7 +15,13 @@ from newboom.boom_compute import (
     process_hourly_status,
     process_minute_metric,
 )
-from newboom.config import CLEAN_CONTEXT, NIGHT_START_HOUR, night_key
+from newboom.config import (
+    CLEAN_CONTEXT,
+    NIGHT_START_HOUR,
+    WINDOW_MIN_VALID_COUNT,
+    WINDOW_MIN_VALID_RATIO,
+    night_key,
+)
 from newboom.database import engine, retry
 from newboom.model import (
     PPI,
@@ -360,7 +366,7 @@ def _night_window_metrics(
         rmssd_ms = ln_rmssd = None
         lf = hf = lf_hf = hf_nu = None
         # Check validity threshold before heavy math[cite: 2]
-        if win.valid_ratio >= 0.80 and win.valid_count > 5:
+        if win.valid_ratio >= WINDOW_MIN_VALID_RATIO and win.valid_count > WINDOW_MIN_VALID_COUNT:
             rmssd_ms, ln_rmssd = win.compute_rmssd()
             lf, hf, lf_hf, hf_nu = win.compute_frequency_domain()
         metrics.append(

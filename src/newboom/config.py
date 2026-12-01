@@ -153,3 +153,11 @@ STATUS_WEIGHT_MATRIX: tuple[tuple[float, ...], ...] = (
 # has no context across the ≤5000-sample batch boundary, so each batch is
 # prefixed with this many already-cleaned PPI; ≥5 fully covers the window (P1-4).
 CLEAN_CONTEXT = 6
+
+# Window-validity gate (boom.calculation.md §4): a window is scored for RMSSD /
+# frequency-domain HRV only when at least WINDOW_MIN_VALID_RATIO of its PPIs are
+# valid AND it holds more than WINDOW_MIN_VALID_COUNT of them. The ratio guards
+# quality (rejects garbage-dominated windows); the count guards statistical
+# power (too few valid PPIs -> unstable RMSSD / FFT). Both must hold.
+WINDOW_MIN_VALID_RATIO = 0.40  # window valid fraction; >= this
+WINDOW_MIN_VALID_COUNT = 5  # strictly more valid PPIs than this (> 5 == >= 6)
