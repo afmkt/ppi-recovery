@@ -985,6 +985,30 @@ def _empty(line=True, title="no rows") -> alt.Chart:
     )
 
 
+def chart_is_empty(chart: "alt.Chart") -> bool:
+    """Whether a chart embeds no plotted rows (the ``_empty`` placeholder).
+
+    A populated chart carries its (downsampled) rows under ``datasets``; the
+    placeholder's dataset is ``[]``. The panels use this to swap a placeholder
+    for a one-line message instead of shipping it to the page: an empty
+    ``marimo-vega`` spec does not clear the marks the *previous* selection left
+    on the frontend, so a placeholder chart would keep the last non-empty
+    device's trace while the caption and table read "0 rows". A non-empty
+    dataset (incl. the window ribbon's gray "no LF/HF" band) stays a chart.
+    """
+    try:
+        spec = chart.to_dict()
+    except Exception:
+        return True
+    datasets = spec.get("datasets") or {}
+    if datasets:
+        return not any(datasets.values())
+    data = spec.get("data")
+    if isinstance(data, dict) and "values" in data:
+        return not data["values"]
+    return True
+
+
 def ppi_clean_chart(df: pd.DataFrame) -> alt.Chart:
     """Cleaned PPI: ``ppi_clean`` (ms between beats) over time, raw ``ppi``
     faint. Both series share the ms axis; a null in one does not blank the

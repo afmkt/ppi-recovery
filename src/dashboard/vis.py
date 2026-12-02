@@ -196,6 +196,11 @@ def ppi_panel(mo, pd, query, get_device, now, window, m):
             + m.window_range_md(window.value, _lower, _upper)
         )
         _chart = m.ppi_clean_chart(_df)
+        # A placeholder chart does not clear the previous device's marks on the
+        # frontend, so swap it for a one-line message when there is nothing to
+        # plot — otherwise the stale trace lingers beside a "0 rows" table.
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no PPI in this window*")
         _table = mo.ui.table(
             _df,
             page_size=100,
@@ -222,7 +227,14 @@ def window_panel(mo, pd, query, get_device, now, window, m):
         # Always render the ribbon: an all-invalid window shows its x-span as a
         # gray "no LF/HF" band (window_ribbon_chart), so the panel never
         # collapses to caption + table when nothing in the window is scored.
-        _items.append(m.window_ribbon_chart(_df))
+        # The band is a real (non-empty) chart, so it survives the
+        # chart_is_empty guard; only a window with no windows at all falls
+        # through to the one-line message (a placeholder chart would not clear
+        # the previous device's ribbon).
+        _chart = m.window_ribbon_chart(_df)
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no windows in this range*")
+        _items.append(_chart)
         _table = mo.ui.table(
             _df,
             page_size=100,
@@ -249,6 +261,8 @@ def minute_panel(mo, pd, query, get_device, now, window, m):
             + m.window_range_md(window.value, _lower, _upper)
         )
         _chart = m.minute_hr_chart(_df)
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no per-minute data in this window*")
         _table = mo.ui.table(
             _df,
             page_size=100,
@@ -276,6 +290,8 @@ def daily_panel(mo, pd, query, get_device, now, window, m):
             )
         )
         _chart = m.daily_autonomic_chart(_df)
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no daily summaries in this range*")
         _table = mo.ui.table(
             _df,
             pagination=True,
@@ -303,6 +319,8 @@ def rmssd_panel(mo, pd, query, get_device, now, window, m):
             )
         )
         _chart = m.rmssd_segment_chart(_df)
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no RMSSD segments in this range*")
         _table = mo.ui.table(
             _df,
             page_size=100,
@@ -333,6 +351,8 @@ def hourly_panel(mo, pd, query, get_device, now, window, m):
             )
         )
         _chart = m.hourly_status_chart(_df)
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no hourly status in this window*")
         _table = mo.ui.table(
             _df,
             page_size=100,
@@ -554,6 +574,8 @@ def recovery_view(mo, query, get_device, now, window, m):
             )
         )
         _chart = m.hr_load_energy_chart(_df)
+        if m.chart_is_empty(_chart):
+            _chart = mo.md("*no per-minute data in this window*")
         _table = mo.ui.table(
             _df,
             page_size=100,

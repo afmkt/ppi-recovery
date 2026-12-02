@@ -761,6 +761,97 @@ def test_window_ribbon_chart_valid_stays_top_level_line():
     assert "encoding" in spec  # top-level line chart, not a layered band
 
 
+# --- chart_is_empty (the placeholder-clearing guard) ------------------------
+# The panels swap a placeholder chart for a one-line message, because an empty
+# marimo-vega spec does not clear the previous selection's marks on the
+# frontend. chart_is_empty must be True only for the true placeholder (0 plotted
+# rows) and False for anything that actually draws — including the window
+# ribbon's gray "no LF/HF" band, which carries a real (single) row.
+
+
+@pytest.mark.parametrize(
+    "cols, helper",
+    [
+        (["time", "ppi", "ppi_clean"], m.ppi_clean_chart),
+        (["window_mid_h", "lf_hf", "state"], m.window_ribbon_chart),
+        (["timestamp", "heart_rate", "heart_rate_zone"], m.minute_hr_chart),
+        (
+            ["summary_date", "sympathetic_pct", "parasympathetic_pct", "transition_pct"],
+            m.daily_autonomic_chart,
+        ),
+        (["timestamp", "night_date", "heart_rate", "total_load", "total_energy"],
+         m.hr_load_energy_chart),
+        (
+            ["night_date", "segment_id", "start_h", "end_h", "trend_type",
+             "lnrmssd_start", "lnrmssd_end"],
+            m.rmssd_segment_chart,
+        ),
+        (
+            ["hour_start", "morning_status", "current_status", "t1", "t2", "t3",
+             "t4", "hr_5min_avg", "is_sleep_or_exercise", "is_temporary"],
+            m.hourly_status_chart,
+        ),
+    ],
+)
+def test_chart_is_empty_true_for_placeholder(cols, helper):
+    chart = helper(pd.DataFrame(columns=cols))
+    assert m.chart_is_empty(chart) is True
+
+
+@pytest.mark.parametrize(
+    "df, helper",
+    [
+        (_make_ppi_chart_df(), m.ppi_clean_chart),
+        (_make_window_chart_df(), m.window_ribbon_chart),
+        (_make_minute_chart_df(), m.minute_hr_chart),
+        (_make_daily_chart_df(), m.daily_autonomic_chart),
+        (_make_hr_load_energy_chart_df(), m.hr_load_energy_chart),
+        (_make_rmssd_chart_df(), m.rmssd_segment_chart),
+        (_make_hourly_chart_df(), m.hourly_status_chart),
+    ],
+)
+def test_chart_is_empty_false_for_populated(df, helper):
+    assert m.chart_is_empty(helper(df)) is False
+
+
+def test_chart_is_empty_false_for_window_band():
+    """The all-invalid window renders a gray 'no LF/HF' band — a real (single
+    row) chart — so it must NOT be classified empty (else it would collapse to
+    the one-line message and the always-render-ribbon design would break)."""
+    df = pd.DataFrame(
+        {
+            "window_mid_h": [8.7, 9.0, 9.2],
+            "state": ["INVALID", "INVALID", "INVALID"],
+            "lf_hf": [None, None, None],
+            "valid_ratio": [0.1, 0.2, 0.0],
+        }
+    )
+    chart = m.window_ribbon_chart(df)
+    assert m.chart_is_empty(chart) is False
+    assert "no LF/HF" in chart.to_json(allow_nan=False)
+
+
+def test_chart_is_empty_true_for_truly_empty_window():
+    """A window with no windows at all is the true placeholder: empty."""
+    df = pd.DataFrame(columns=["window_mid_h", "lf_hf", "state", "valid_ratio"])
+    assert m.chart_is_empty(m.window_ribbon_chart(df)) is True
+
+
+def test_window_ribbon_chart_valid_stays_top_level_line():
+    """A window with any valid LF/HF stays a top-level line chart (the state
+    normalization path is untouched by the all-invalid band branch)."""
+    df = pd.DataFrame(
+        {
+            "window_mid_h": [1.0, 2.0, 3.0],
+            "lf_hf": [0.5, 0.6, 0.55],
+            "state": ["PARASYMPATHETIC", "TRANSITION", "SYMPATHETIC"],
+        }
+    )
+    chart = m.window_ribbon_chart(df)
+    spec = chart.to_dict()
+    assert "encoding" in spec  # top-level line chart, not a layered band
+
+
 def test_rmssd_segment_chart_normalizes_trend_case():
     # Regression: the DB stores TrendType as the enum *name* (uppercase, e.g.
     # "RISING"); the color scale fixes a lowercase domain. Without lowercasing,
