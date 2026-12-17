@@ -22,7 +22,9 @@ Stage design notes
 * The sleep-debt chain is **replayed statelessly** from the device's ``Sleep``
   records on every run (chronological, D_t = max(0, 0.70·D_{t-1} + Tneed −
   Tsleep)), so a recomputed night can never inherit a stale debt. A night with
-  no Sleep record decays the debt without adding to it (no data ⇒ no new debt).
+  no Sleep record is skipped entirely — the debt carries across the gap
+  unchanged: §10 forbids counting device-offline time as sleep debt, and
+  decaying it would fabricate recovery the same way.
 * A night is recomputed when ``recovery_computed_at`` is unset or older than
   the night's ``Sleep.time`` / latest ``WindowMetric.window_end`` (new data,
   re-upload). In-place value corrections that move no timestamp are not
