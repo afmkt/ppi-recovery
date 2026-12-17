@@ -98,7 +98,8 @@ TREND_SLOPE = 0.03
 # The base-score and sleep-score 4x4 weight grid is implemented below.
 # Implemented: formal deduction/bonus (§3-§4), SpO2-dependent deltas, the
 # per-hour dynamic correction (§5, process_hourly_status), and post-wake
-# morning HRV (§6). Only the recovery_* fields remain pending.
+# morning HRV (§6). The recovery score is a separate algorithm — see
+# :mod:`newboom.boom_recovery` (docs/BOOM_恢复分数计算说明_完整版.docx).
 # ---------------------------------------------------------------------------
 STATUS_BASE = 50  # Numerator for both base and sleep score (score = 50 / weight)
 STATUS_SLEEP_DEFAULT = 50  # Temp-mode sleep_score default
@@ -161,3 +162,100 @@ CLEAN_CONTEXT = 6
 # power (too few valid PPIs -> unstable RMSSD / FFT). Both must hold.
 WINDOW_MIN_VALID_RATIO = 0.40  # window valid fraction; >= this
 WINDOW_MIN_VALID_COUNT = 5  # strictly more valid PPIs than this (> 5 == >= 6)
+
+
+# ---------------------------------------------------------------------------
+# Recovery score (docs/BOOM_恢复分数计算说明_完整版.docx)
+#
+# Recovery = clip[(Sbase + Δtrend) × Ksleep × Kdebt, 0, 100], rounded
+# half-up. Sbase = 0.70 × Sphys + 0.30 × Sprocess; the frequency-process
+# module drops out (Sbase = Sphys) when frequency-domain coverage is too low.
+# All weights / mappings below follow the doc's section numbers.
+# ---------------------------------------------------------------------------
+
+# §3 personal dynamic baseline: rolling window of qualified prior nights,
+# μ = median, MAD = median(|X − μ|), σ = 1.4826 × MAD, Z = (X − μ) / max(σ, σmin).
+RECOVERY_BASELINE_DAYS = 28  # §3.1: 此前 28 个自然日, 不含当晚
+RECOVERY_MAD_SCALE = 1.4826  # §3.1: MAD -> σ consistency constant
+
+# §3.1 σmin — variability floors so tiny history swings don't explode Z. The
+# doc leaves these "待实测校准"; these are engineering defaults per metric.
+RECOVERY_SIGMA_MIN_LNRSSD = 0.05  # ln(RMSSD) units
+RECOVERY_SIGMA_MIN_HR = 2.0  # bpm (sleep HR and resting HR share the floor)
+RECOVERY_SIGMA_MIN_RATIO = 0.05  # restorative / high LF-HF fractions
+RECOVERY_SIGMA_MIN_CONTINUITY = 10.0  # continuity C, minutes
+
+# §3.3 maturity tiers by qualified baseline nights:
+#   < 7 accumulating (no score) · 7-13 low-confidence trial · >= 14 formal.
+RECOVERY_MIN_NIGHTS = 7
+RECOVERY_TRIAL_NIGHTS = 14
+# §4 physiological recovery level (70% of base): Sphys = w_hrv × SHRV + w_hr × SHR
+RECOVERY_BASE_PHYS_WEIGHT = 0.70  # §8: Sbase = 0.70 × Sphys + 0.30 × Sprocess
+RECOVERY_BASE_PROCESS_WEIGHT = 0.30
+RECOVERY_PHYS_HRV_WEIGHT = 0.55  # §4.3
+RECOVERY_PHYS_HR_WEIGHT = 0.45
+
+# §5 night recovery process (30% of base):
+# Sprocess = w_ratio × Sratio + w_cont × Scontinuity + w_high × Shigh
+RECOVERY_PROCESS_RATIO_WEIGHT = 0.65  # §5.4
+RECOVERY_PROCESS_CONTINUITY_WEIGHT = 0.20
+RECOVERY_PROCESS_HIGH_WEIGHT = 0.15
+
+# Sub-score mapping: clip(75 ± 25 × Z, 0, 100) — ±1σ moves the score 25 points.
+RECOVERY_SCORE_CENTER = 75.0
+RECOVERY_SCORE_SCALE = 25.0
+
+# §6.2 sleep-sufficiency coefficient: Ksleep = min(1, Tsleep / Tneed) ** 0.8
+RECOVERY_SLEEP_K_EXP = 0.8
+DEFAULT_SLEEP_TARGET_H = 8.0  # §6.1: adult default when Tneed is unset
+
+# §6.3 cumulative sleep debt (hours): D_t = max(0, decay × D_{t-1} + Tneed − Tsleep)
+# and Kdebt = max(floor, exp(−rate × D_{t-1})) — the score uses the *previous*
+# night's D so tonight's shortfall is not double-counted. The chain is replayed
+# statelessly from the Sleep records, so no per-day debt state is ever trusted.
+RECOVERY_DEBT_DECAY = 0.70
+RECOVERY_DEBT_RATE = 0.03
+RECOVERY_DEBT_K_FLOOR = 0.85
+
+# §7 multi-day trend correction: short window D-7..D-1 vs long window D-35..D-8,
+# Δtrend = clip(gain × (Z_V,7 − Z_R,7), min, max) — additive, applied before the
+# multiplicative sleep corrections.
+RECOVERY_TREND_SHORT_DAYS = 7
+RECOVERY_TREND_LONG_DAYS = 28
+RECOVERY_TREND_GAIN = 5.0
+RECOVERY_TREND_MIN = -15.0
+RECOVERY_TREND_MAX = 5.0
+
+# §10 data-quality gates, independent of the score: coverage = valid sleep
+# seconds / confirmed sleep seconds, per domain. < min => module unscored (time
+# domain) or dropped (frequency domain => Sbase = Sphys); [min, good) still
+# computes but is flagged low-confidence via the stored coverage ratios.
+RECOVERY_COVERAGE_GOOD = 0.90
+RECOVERY_COVERAGE_MIN = 0.70
+
+# §5.1/§5.2 episode geometry: each 5-min window represents its central 1 minute
+# (60 s of clock time); when accumulating sleep time a window contributes the
+# overlap seconds of that central minute with the sleep interval (max 60 s).
+RECOVERY_CENTRAL_MINUTE_S = 60.0
+
+# §9 建议的产品展示分档 — display only, never a training-intensity rule.
+# Canonical source for the band label: the API (``boom/recovery.py``) and the
+# dashboard (``dashboard/metrics.py``) both render through ``recovery_band`` so
+# the two surfaces cannot drift. Ordered best → worst by lower threshold.
+RECOVERY_BANDS: tuple[tuple[int, str], ...] = (
+    (90, "恢复非常充分"),
+    (75, "恢复良好"),
+    (60, "恢复一般"),
+    (40, "恢复不足"),
+    (0, "恢复明显受限"),
+)
+
+
+def recovery_band(score: int | None) -> str:
+    """§9 display-band label for a recovery score; ``""`` when unscored."""
+    if score is None:
+        return ""
+    for threshold, label in RECOVERY_BANDS:
+        if score >= threshold:
+            return label
+    return RECOVERY_BANDS[-1][1]

@@ -29,6 +29,11 @@ class Device(SQLModel, table=True):
     age: int | None = Field(
         default=None, description="User age; HR_max = 220 - age when set"
     )
+    sleep_target_hours: float | None = Field(
+        default=None,
+        description="User-set sleep need Tneed in hours (recovery doc §6.1); "
+        "None falls back to DEFAULT_SLEEP_TARGET_H (8h)",
+    )
     ppi: Mapped[list["PPI"]] = Relationship(back_populates="device")
     sleep: Mapped[list["Sleep"]] = Relationship(back_populates="device")
     window_metrics: Mapped[list["WindowMetric"]] = Relationship(back_populates="device")
@@ -354,6 +359,76 @@ class DailySummary(SQLModel, table=True):
     )
     recovery_sleep_percentage: int | None = Field(default=None)
     recovery_sleep_duration_min: int | None = Field(default=None)
+
+    # --- Recovery score (docs/BOOM_恢复分数计算说明_完整版.docx) ---
+    # Per-night raw values feeding the 28-day rolling baselines (§3), one row
+    # per night, always excluding the night itself when read back.
+    recovery_lnrssd_val: float | None = Field(
+        default=None,
+        description="§4.1 Vt: overlap-weighted night mean of per-window ln(RMSSD)",
+    )
+    recovery_sleep_hr_val: float | None = Field(
+        default=None, description="§4.2 mean sleep heart rate during the sleep interval"
+    )
+    recovery_rest_ratio_val: float | None = Field(
+        default=None, description="§5.1 Rrestorative: Trestorative / Tvalid (0-1)"
+    )
+    recovery_continuity_val: float | None = Field(
+        default=None,
+        description="§5.2 C = Σdⱼ²/Σdⱼ over low-LF/HF episodes, minutes",
+    )
+    recovery_high_ratio_val: float | None = Field(
+        default=None, description="§5.3 Rhigh: high-LF/HF time / Tvalid (0-1)"
+    )
+    recovery_tsleep_h: float | None = Field(
+        default=None, description="§6.2 Tsleep: the night's confirmed sleep, hours"
+    )
+    # Score outputs (§8). score is null when data is insufficient — never 0.
+    recovery_score: int | None = Field(
+        default=None, description="§8 final recovery score 0-100 (half-up rounded); "
+        "None = not scored (insufficient data / baseline building)"
+    )
+    recovery_base_score: float | None = Field(
+        default=None, description="§8 Sbase (full precision)"
+    )
+    recovery_phys_score: float | None = Field(
+        default=None, description="§4.3 Sphys = 0.55 SHRV + 0.45 SHR"
+    )
+    recovery_process_score: float | None = Field(
+        default=None, description="§5.4 Sprocess = 0.65/0.20/0.15 mix"
+    )
+    recovery_trend_delta: float | None = Field(
+        default=None, description="§7 Δtrend, clipped to [-15, +5]"
+    )
+    recovery_k_sleep: float | None = Field(default=None, description="§6.2 Ksleep")
+    recovery_k_debt: float | None = Field(default=None, description="§6.3 Kdebt")
+    sleep_debt_h: float | None = Field(
+        default=None,
+        description="§6.3 D_t stored for the next night: max(0, 0.70 D_{t-1} + "
+        "Tneed - Tsleep); the score itself uses D_{t-1}",
+    )
+    recovery_time_coverage: float | None = Field(
+        default=None, description="§10 time-domain coverage (HR + lnRMSSD valid "
+        "sleep seconds / confirmed sleep seconds, 0-1)"
+    )
+    recovery_freq_coverage: float | None = Field(
+        default=None, description="§10 frequency-domain coverage (LF/HF valid "
+        "sleep seconds / confirmed sleep seconds, 0-1)"
+    )
+    recovery_baseline_nights: int | None = Field(
+        default=None,
+        description="§3.3 qualified nights (lnRMSSD present) in the 28-day window",
+    )
+    recovery_confidence: str | None = Field(
+        default=None,
+        description="§3.3 maturity: None = accumulating (no score), 'trial' "
+        "(7-13 nights), 'formal' (>= 14 nights)",
+    )
+    recovery_computed_at: NaiveDatetime | None = Field(
+        default=None,
+        description="When the recovery stage last computed this night; the stage "
+        "recomputes when the night's Sleep record or latest window is newer",
+    )
 
     # --- Training Load & Supercompensation (TSB/ATL/CTL) ---
     atl: float | None = Field(default=None, description="Short-term load")

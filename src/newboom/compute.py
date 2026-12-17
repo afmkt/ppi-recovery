@@ -15,6 +15,7 @@ from newboom.boom_compute import (
     process_hourly_status,
     process_minute_metric,
 )
+from newboom.boom_recovery import process_recovery_scores
 from newboom.config import (
     CLEAN_CONTEXT,
     NIGHT_START_HOUR,
@@ -1002,6 +1003,11 @@ def _process_one_device(device: Device, run_diagnostics: bool) -> None:
     summary_count = process_daily_summary_pipeline(device.id)
     if summary_count > 0:
         print(f"Generated {summary_count} daily summaries for device {device.id}")
+    # Recovery score (docs/BOOM_恢复分数计算说明_完整版): its own stage because a
+    # night only settles at wake-up (~07:00), long after the daily summary froze.
+    recovery_count = process_recovery_scores(device.id)
+    if recovery_count > 0:
+        print(f"Updated recovery scores for {recovery_count} night(s) of device {device.id}")
     hourly_count = process_hourly_status(device.id)
     if hourly_count > 0:
         print(f"Updated hourly dynamic status for device {device.id}")

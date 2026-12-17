@@ -553,10 +553,12 @@ def upload_view(mo, uploader, pd):
 
 
 @app.cell
-def recovery_view(mo, query, get_device, now, window, m):
+def load_energy_view(mo, query, get_device, now, window, m):
+    # (Historically named ``recovery_view``; renamed when the tab grew a real
+    # Recovery tab — this cell has always rendered the HR · load · energy figure.)
     _dv = get_device()
     if _dv is None:
-        recovery_view = mo.md("*select a device*")
+        load_energy_view = mo.md("*select a device*")
     else:
         _id = int(_dv["id"])
         _lower, _upper = m.window_bounds(now.value, window.value)
@@ -583,7 +585,56 @@ def recovery_view(mo, query, get_device, now, window, m):
             show_download=True,
             freeze_columns_left=["timestamp"],
         )
-        recovery_view = mo.vstack([_caption, _chart, _table])
+        load_energy_view = mo.vstack([_caption, _chart, _table])
+    return (load_energy_view,)
+
+
+@app.cell
+def recovery_view(mo, query, get_device, now, window, m):
+    # Recovery tab (docs/BOOM_恢复分数计算说明_完整版): the nightly recovery
+    # score off ``dailysummary`` — score trend (band-colored per §9), the
+    # Sphys/Sprocess/Sbase decomposition, sleep debt vs nightly sleep, and the
+    # full per-night table (components, coverage, maturity). Unscored nights
+    # (score null = insufficient data) render as blanks, never 0.
+    _dv = get_device()
+    if _dv is None:
+        recovery_view = mo.md("*select a device*")
+    else:
+        _id = int(_dv["id"])
+        _lower, _upper = m.window_bounds(now.value, window.value)
+        _df = m.recovery_table(query, _id, cutoff=_lower, upper=_upper)
+        _scored = int(_df["recovery_score"].notna().sum()) if not _df.empty else 0
+        _caption = mo.md(
+            f"**{len(_df)} night(s)** · {_scored} scored · "
+            + m.window_range_md(
+                window.value,
+                _lower,
+                _upper,
+                "recovery score · components · sleep debt",
+            )
+        )
+        _items = [_caption]
+        _score_chart = m.recovery_score_chart(_df)
+        _items.append(
+            _score_chart
+            if not m.chart_is_empty(_score_chart)
+            else mo.md("*no recovery scores in this window*")
+        )
+        _comp_chart = m.recovery_components_chart(_df)
+        if not m.chart_is_empty(_comp_chart):
+            _items.append(_comp_chart)
+        _sleep_chart = m.recovery_sleep_chart(_df)
+        if not m.chart_is_empty(_sleep_chart):
+            _items.append(_sleep_chart)
+        _table = mo.ui.table(
+            _df,
+            pagination=True,
+            page_size=10,
+            show_download=True,
+            freeze_columns_left=["summary_date"],
+        )
+        _items.append(_table)
+        recovery_view = mo.vstack(_items)
     return (recovery_view,)
 
 
@@ -664,7 +715,16 @@ def docs_view(mo, get_device):
 
 
 @app.cell
-def _(mo, sidebar, overview_view, tables_view, recovery_view, upload_view, docs_view):
+def _(
+    mo,
+    sidebar,
+    overview_view,
+    tables_view,
+    load_energy_view,
+    recovery_view,
+    upload_view,
+    docs_view,
+):
     mo.hstack(
         [
             sidebar,
@@ -672,7 +732,8 @@ def _(mo, sidebar, overview_view, tables_view, recovery_view, upload_view, docs_
                 {
                     "Overview": overview_view,
                     "Tables": tables_view,
-                    "Load & Energy": recovery_view,
+                    "Load & Energy": load_energy_view,
+                    "Recovery": recovery_view,
                     "Upload": upload_view,
                     "API Docs": docs_view,
                 }

@@ -14,7 +14,8 @@ are two controls shared by *every* tab and sub-tab:
   so the whole dashboard reads one consistent range. Set "Now" back to a past
   instant to view a historical device.
 
-The main area has tabs (Overview / Tables / Load & Energy / Upload / API Docs).
+The main area has tabs (Overview / Tables / Load & Energy / Recovery / Upload /
+API Docs).
 
 ## Overview tab
 
@@ -94,6 +95,28 @@ All three series live in `minutemetric`, so one bounded query
 the Tables sub-tabs it is driven by the **global** `now` + `time window`
 controls in the left sidebar — the same window every tab shares — so no per-tab
 dropdown is needed. Builders are tested in `tests/test_dashboard_tables.py`.
+
+## Recovery tab
+
+The nightly recovery score from `docs/BOOM_恢复分数计算说明_完整版.docx`, read
+off `dailysummary` (`dashboard.metrics.recovery_table`, one row per night,
+day-granular window). Three stacked charts plus the full table:
+
+- **Recovery score** — the §8 score per night (0-100), points colored by the
+  §9 display band (`config.recovery_band`, the same function the API serves —
+  the two surfaces cannot drift). Unscored nights (score NULL = insufficient
+  data, never 0) drop out of the line instead of plotting as zero.
+- **Score components** — the Sphys / Sprocess / Sbase decomposition (§4/§5/§8),
+  so a night's score can be read as *why*: physiology vs night process.
+- **Sleep debt & nightly sleep** — the cumulative debt D and that night's
+  Tsleep in hours (§6): how far behind the target, and what paid it down.
+- **Table** — every stored field: the score decomposition, Ksleep/Kdebt, the
+  debt, the per-night baseline values (lnRMSSD, sleep HR, restorative ratio,
+  continuity, high LF/HF ratio), the §10 coverage ratios and the §3.3
+  maturity (`confidence`: null = accumulating, trial, formal).
+
+Driven by the same global `now` + `time window` controls as every other tab.
+Builders are tested in `tests/test_dashboard_tables.py`.
 
 ## Upload tab
 

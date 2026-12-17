@@ -669,6 +669,24 @@ def _make_hourly_chart_df():
     )
 
 
+def _make_recovery_chart_df():
+    """Two scored nights + one unscored night, mirroring ``recovery_table``
+    output (including the derived ``band`` column) for the Recovery-tab charts.
+    """
+    return pd.DataFrame(
+        {
+            "summary_date": ["2026-10-11", "2026-10-12", "2026-10-13"],
+            "recovery_score": [82, 75, None],
+            "band": ["恢复良好", "恢复良好", ""],
+            "recovery_phys_score": [80.0, 75.0, None],
+            "recovery_process_score": [85.0, 75.0, None],
+            "recovery_base_score": [81.5, 75.0, None],
+            "sleep_debt_h": [1.0, 0.0, None],
+            "recovery_tsleep_h": [7.5, 8.0, None],
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "df, helper",
     [
@@ -679,6 +697,9 @@ def _make_hourly_chart_df():
         (_make_hr_load_energy_chart_df(), m.hr_load_energy_chart),
         (_make_rmssd_chart_df(), m.rmssd_segment_chart),
         (_make_hourly_chart_df(), m.hourly_status_chart),
+        (_make_recovery_chart_df(), m.recovery_score_chart),
+        (_make_recovery_chart_df(), m.recovery_components_chart),
+        (_make_recovery_chart_df(), m.recovery_sleep_chart),
     ],
 )
 def test_charts_render_to_json_on_populated_data(df, helper):
@@ -711,6 +732,19 @@ def test_charts_render_to_json_on_populated_data(df, helper):
             ["hour_start", "morning_status", "current_status", "t1", "t2", "t3",
              "t4", "hr_5min_avg", "is_sleep_or_exercise", "is_temporary"],
             m.hourly_status_chart,
+        ),
+        (
+            ["summary_date", "recovery_score", "band"],
+            m.recovery_score_chart,
+        ),
+        (
+            ["summary_date", "recovery_phys_score", "recovery_process_score",
+             "recovery_base_score"],
+            m.recovery_components_chart,
+        ),
+        (
+            ["summary_date", "sleep_debt_h", "recovery_tsleep_h"],
+            m.recovery_sleep_chart,
         ),
     ],
 )
@@ -791,6 +825,19 @@ def test_window_ribbon_chart_valid_stays_top_level_line():
              "t4", "hr_5min_avg", "is_sleep_or_exercise", "is_temporary"],
             m.hourly_status_chart,
         ),
+        (
+            ["summary_date", "recovery_score", "band"],
+            m.recovery_score_chart,
+        ),
+        (
+            ["summary_date", "recovery_phys_score", "recovery_process_score",
+             "recovery_base_score"],
+            m.recovery_components_chart,
+        ),
+        (
+            ["summary_date", "sleep_debt_h", "recovery_tsleep_h"],
+            m.recovery_sleep_chart,
+        ),
     ],
 )
 def test_chart_is_empty_true_for_placeholder(cols, helper):
@@ -808,6 +855,9 @@ def test_chart_is_empty_true_for_placeholder(cols, helper):
         (_make_hr_load_energy_chart_df(), m.hr_load_energy_chart),
         (_make_rmssd_chart_df(), m.rmssd_segment_chart),
         (_make_hourly_chart_df(), m.hourly_status_chart),
+        (_make_recovery_chart_df(), m.recovery_score_chart),
+        (_make_recovery_chart_df(), m.recovery_components_chart),
+        (_make_recovery_chart_df(), m.recovery_sleep_chart),
     ],
 )
 def test_chart_is_empty_false_for_populated(df, helper):
@@ -1052,6 +1102,102 @@ def test_daily_table_no_bounds_when_window_none():
     m.daily_table(query, 1)
     sql = calls[0]
     assert "summary_date >=" not in sql and "summary_date <=" not in sql
+
+
+# --- recovery_table (Recovery tab) ------------------------------------------
+
+_RECOVERY_COLS = [
+    "recovery_score", "recovery_base_score", "recovery_phys_score",
+    "recovery_process_score", "recovery_trend_delta", "recovery_k_sleep",
+    "recovery_k_debt", "sleep_debt_h", "recovery_tsleep_h",
+    "recovery_sleep_percentage", "recovery_sleep_duration_min",
+    "recovery_lnrssd_val", "recovery_sleep_hr_val", "recovery_rest_ratio_val",
+    "recovery_continuity_val", "recovery_high_ratio_val",
+    "recovery_time_coverage", "recovery_freq_coverage",
+    "recovery_baseline_nights", "recovery_confidence",
+]
+
+
+def _recovery_rows() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "summary_date": ["2026-01-02", "2026-01-01"],
+            "recovery_score": [82, None],
+            "recovery_base_score": [81.5, None],
+            "recovery_phys_score": [80.0, None],
+            "recovery_process_score": [85.0, None],
+            "recovery_trend_delta": [1.0, None],
+            "recovery_k_sleep": [0.95, None],
+            "recovery_k_debt": [0.97, None],
+            "sleep_debt_h": [1.0, None],
+            "recovery_tsleep_h": [7.5, None],
+            "recovery_sleep_percentage": [50, None],
+            "recovery_sleep_duration_min": [240, None],
+            "recovery_lnrssd_val": [3.8, None],
+            "recovery_sleep_hr_val": [55.0, None],
+            "recovery_rest_ratio_val": [0.5, None],
+            "recovery_continuity_val": [120.0, None],
+            "recovery_high_ratio_val": [0.25, None],
+            "recovery_time_coverage": [0.95, None],
+            "recovery_freq_coverage": [0.88, None],
+            "recovery_baseline_nights": [20, 0],
+            "recovery_confidence": ["formal", None],
+        }
+    )
+
+
+def test_recovery_table_selects_score_columns_no_limit():
+    query, calls = fake_query(_recovery_rows())
+    out = m.recovery_table(query, 1)
+    sql = calls[0].lower()
+    # the recovery subset is pulled in ...
+    for col in _RECOVERY_COLS:
+        assert col in sql, col
+    # ... and nothing else from the 60+-column summary table is dragged along.
+    for col in ["status_score", "boom_go_text", "energy_end_f", "hrv_night_avg"]:
+        assert col not in sql, col
+    # one row/day: no cap, newest first.
+    assert "order by summary_date desc" in sql
+    assert "limit" not in sql
+    assert "from dailysummary where device_id = 1 order by summary_date desc" in sql
+    assert len(out) == 2
+
+
+def test_recovery_table_derives_band_column():
+    # §9 band label per scored night; an unscored night (score NULL) gets "" —
+    # the UI must never read it as a 0-band.
+    query, _ = fake_query(_recovery_rows())
+    out = m.recovery_table(query, 1)
+    assert "band" in out.columns
+    bands = dict(zip(out["summary_date"], out["band"]))
+    assert bands["2026-01-02"] == "恢复良好"  # 82 → 75-89 band
+    assert bands["2026-01-01"] == ""
+
+
+def test_recovery_table_window_bounds_at_day_granularity():
+    query, calls = fake_query(_recovery_rows())
+    m.recovery_table(
+        query, 1,
+        cutoff=pd.Timestamp("2025-12-31 00:00:00"),
+        upper=pd.Timestamp("2026-01-02 23:00:00"),
+    )
+    sql = calls[0]
+    assert "summary_date >= '2025-12-31'" in sql
+    assert "summary_date <= '2026-01-02'" in sql
+    assert "device_id = 1" in sql
+
+
+def test_recovery_score_chart_drops_unscored_nights():
+    """Every night unscored (score NULL — §8/§10 insufficient data) is the
+    placeholder, never a line of zeros."""
+    df = pd.DataFrame(
+        {
+            "summary_date": ["2026-01-01", "2026-01-02"],
+            "recovery_score": [None, None],
+            "band": ["", ""],
+        }
+    )
+    assert m.chart_is_empty(m.recovery_score_chart(df)) is True
 
 
 # --- raw_input_quality / coverage_quality (raw-input coverage & quality) ----

@@ -15,6 +15,10 @@ submodule owns one page of ``docs/boom.v1.0.docx`` and exposes a ``router``:
 * ``coach``          — 11.x BOOM_COACH
 * ``upload``         — 10.x 蓝牙数据上传
 
+``recovery`` (恢复分数) is an addition beyond the v1.0 page list: it serves the
+score computed by :mod:`newboom.boom_recovery` per
+docs/BOOM_恢复分数计算说明_完整版.docx.
+
 Bluetooth uploads (doc §10) are scaffolded by ``upload`` and implemented by
 :mod:`newboom.upload` (mounted at ``/api/upload``, returns ``ApiResponse``).
 The §10 request shapes follow ``docs/new-interface.md``.
@@ -32,6 +36,7 @@ from newboom.boom.home import router as home_router
 from newboom.boom.load import router as load_router
 from newboom.boom.ppi import router as ppi_router
 from newboom.boom.questionnaire import router as questionnaire_router
+from newboom.boom.recovery import router as recovery_router
 from newboom.boom.sleep import router as sleep_router
 from newboom.boom.status import router as status_router
 from newboom.boom.superrecovery import router as superrecovery_router
@@ -48,6 +53,7 @@ router.include_router(superrecovery_router)
 router.include_router(body_metrics_router)
 router.include_router(calendar_router)
 router.include_router(questionnaire_router)
+router.include_router(recovery_router)
 router.include_router(upload_router)
 router.include_router(coach_router)
 # Legacy raw PPI read (compat shim, raw-list contract — not a doc page).

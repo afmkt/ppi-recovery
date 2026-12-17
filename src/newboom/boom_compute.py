@@ -906,8 +906,9 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
             existing.sleep_score = sleep_score
             existing.load_score = load_score
             existing.sleep_quality = metrics["sleep_quality"]
-            existing.recovery_sleep_percentage = 55
-            existing.recovery_sleep_duration_min = int(metrics["deep_sleep_min"])
+            # recovery_sleep_* are owned by the boom_recovery stage (real
+            # Trestorative values); left untouched here so the hard-coded
+            # placeholder no longer overwrites them on daily recomputes.
             existing.boom_go_text = coaching_text
             existing.supercomp_time = "次日 10:00 – 14:00"
             existing.training_suggestion = "中高强度训练（阈值 / 间歇）"
@@ -951,8 +952,9 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
                 sleep_score=sleep_score,
                 load_score=load_score,
                 sleep_quality=metrics["sleep_quality"],
-                recovery_sleep_percentage=55,
-                recovery_sleep_duration_min=int(metrics["deep_sleep_min"]),
+                # recovery_sleep_* are owned by the boom_recovery stage (real
+                # Trestorative values); the recovery stage fills them on settled
+                # nights instead of a hard-coded placeholder.
                 boom_go_text=coaching_text,
                 supercomp_time="次日 10:00 – 14:00",
                 training_suggestion="中高强度训练（阈值 / 间歇）",

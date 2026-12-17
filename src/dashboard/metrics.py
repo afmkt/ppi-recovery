@@ -16,6 +16,8 @@ import altair as alt
 import pandas as pd
 from altair.typing import EncodeKwds
 
+from newboom.config import recovery_band
+
 # --- physiological sanity bounds --------------------------------------------
 # Device-raw scale. See docs/new-interface.md §3.1: spo2 is stored raw ×10
 # (950 = 95.0%); a 0 means "device did not report spo2 this second", not 0%.
@@ -920,6 +922,48 @@ def daily_table(query, device_id, cutoff=None, upper=None) -> pd.DataFrame:
     )
 
 
+def recovery_table(query, device_id, cutoff=None, upper=None) -> pd.DataFrame:
+    """Per-night recovery-score rows for a device, newest first (one per day).
+
+    Backs the Recovery tab: the §8 score decomposition (score / base / phys /
+    process / trend / Ksleep / Kdebt), the §6 sleep debt + nightly sleep, the
+    §3-§5 per-night baseline values, and the §10 coverage / §3.3 maturity
+    fields, all read off ``dailysummary``. A derived ``band`` column labels
+    each scored night with the §9 display band (``config.recovery_band``;
+    "" when unscored — the UI must never read an unscored night as 0).
+
+    Like ``daily_table`` / ``rmssd_segment_table``, the window is applied at
+    *day* granularity on ``summary_date``; one row/day keeps it tiny, so no
+    ``LIMIT`` is needed.
+    """
+    clauses: list[str] = []
+    if cutoff is not None:
+        clauses.append("summary_date >= '" + _day_literal(cutoff) + "'")
+    if upper is not None:
+        clauses.append("summary_date <= '" + _day_literal(upper) + "'")
+    df = query(
+        "select summary_date, recovery_score, recovery_base_score, "
+        "recovery_phys_score, recovery_process_score, recovery_trend_delta, "
+        "recovery_k_sleep, recovery_k_debt, sleep_debt_h, recovery_tsleep_h, "
+        "recovery_sleep_percentage, recovery_sleep_duration_min, "
+        "recovery_lnrssd_val, recovery_sleep_hr_val, recovery_rest_ratio_val, "
+        "recovery_continuity_val, recovery_high_ratio_val, "
+        "recovery_time_coverage, recovery_freq_coverage, "
+        "recovery_baseline_nights, recovery_confidence "
+        "from dailysummary where " + _where_device(device_id, *clauses)
+        + " order by summary_date desc"
+    )
+    if not df.empty:
+        df = df.copy()
+        df["band"] = [
+            recovery_band(None if pd.isna(s) else int(s))
+            for s in df["recovery_score"]
+        ]
+    else:
+        df["band"] = pd.Series(dtype=object)
+    return df
+
+
 def rmssd_segment_table(query, device_id, cutoff=None, upper=None, cap=5000) -> pd.DataFrame:
     """Most-recent RMSSD macro-segments for a device, newest night first,
     segments in ascending order — the timing, window count, trend classification
@@ -1252,6 +1296,144 @@ def daily_autonomic_chart(df: pd.DataFrame) -> alt.Chart:
         .properties(
             width=560, height=180,
             title="Autonomic balance — % of night windows by state",
+        )
+    )
+
+
+# §9 band colors (best → worst), paired with ``config.RECOVERY_BANDS`` labels.
+# The labels come from config (single source shared with the API); the colors
+# are a dashboard-presentation concern and live here.
+_RECOVERY_BAND_COLORS = {
+    "恢复非常充分": "#2ca02c",  # green
+    "恢复良好": "#98df8a",  # light green
+    "恢复一般": "#ffbb78",  # amber
+    "恢复不足": "#ff7f0e",  # orange
+    "恢复明显受限": "#d62728",  # red
+}
+
+
+def _recovery_df(df: pd.DataFrame, need: list[str]) -> pd.DataFrame:
+    """Common prep for the recovery charts: parse ``summary_date``, keep the
+    rows that carry every column in ``need``, oldest first (a daily trend
+    reads left → right)."""
+    d = df.copy()
+    d["summary_date"] = pd.to_datetime(d["summary_date"], errors="coerce")
+    d = d.dropna(subset=["summary_date"] + need)
+    return d.sort_values("summary_date").reset_index(drop=True)
+
+
+def recovery_score_chart(df: pd.DataFrame) -> alt.Chart:
+    """Recovery score per night (0-100), points colored by the §9 display band.
+
+    Unscored nights (``recovery_score`` NULL — insufficient data, §8/§10) drop
+    out rather than plotting as 0; the band legend is what tells the UI apart
+    from a genuinely low night.
+    """
+    if df is None or df.empty:
+        return _empty(line=True, title="Recovery score — no rows")
+    d = _recovery_df(df, ["recovery_score"])
+    if d.empty:
+        return _empty(line=True, title="Recovery score — no scored nights")
+    # Insertion order of the dict is best → worst, so the legend reads that way.
+    labels = list(_RECOVERY_BAND_COLORS.keys())
+    # Tooltip is decoration: list only the columns this frame actually carries
+    # (a partial frame must not fail Altair's field-type resolution).
+    tooltip = [
+        c
+        for c in ("summary_date", "recovery_score", "band", "recovery_confidence")
+        if c in d.columns
+    ]
+    return (
+        alt.Chart(d)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("summary_date:T", title="date"),
+            y=alt.Y(
+                "recovery_score:Q",
+                title="recovery score",
+                scale=alt.Scale(domain=[0, 100]),
+            ),
+            color=alt.Color(
+                "band:N",
+                title="§9 band",
+                scale=alt.Scale(
+                    domain=labels,
+                    range=list(_RECOVERY_BAND_COLORS.values()),
+                ),
+            ),
+            tooltip=tooltip,
+        )
+        .properties(
+            width=560, height=180,
+            title="Recovery score — 恢复分数 (null = 暂不评分)",
+        )
+    )
+
+
+def recovery_components_chart(df: pd.DataFrame) -> alt.Chart:
+    """Sphys / Sprocess / Sbase decomposition lines per night (0-100).
+
+    Shows *why* a night scored what it did: the physiological level (§4), the
+    night recovery process (§5) and the assembled base (§8). A night missing
+    one component simply draws the others (per-series NaN drop after the melt).
+    """
+    if df is None or df.empty:
+        return _empty(line=True, title="Score components — no rows")
+    cols = ["recovery_phys_score", "recovery_process_score", "recovery_base_score"]
+    present = [c for c in cols if c in df.columns]
+    if not present:
+        return _empty(line=True, title="Score components — no rows")
+    d = _recovery_df(df, ["summary_date"])
+    m = d.melt(id_vars="summary_date", value_vars=present,
+               var_name="component", value_name="score")
+    m = m.dropna()
+    if m.empty:
+        return _empty(line=True, title="Score components — no rows")
+    return (
+        alt.Chart(m)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("summary_date:T", title="date"),
+            y=alt.Y("score:Q", title="score", scale=alt.Scale(domain=[0, 100])),
+            color=alt.Color("component:N", title="component"),
+            tooltip=["summary_date", "component", "score"],
+        )
+        .properties(
+            width=560, height=180,
+            title="Score components — Sphys · Sprocess · Sbase",
+        )
+    )
+
+
+def recovery_sleep_chart(df: pd.DataFrame) -> alt.Chart:
+    """Sleep debt (cumulative D, hours) and the night's sleep (Tsleep, hours).
+
+    Both series share the hours axis: the debt bar of "how far behind the
+    target" against the sleep that paid (or grew) it down (§6).
+    """
+    if df is None or df.empty:
+        return _empty(line=True, title="Sleep debt — no rows")
+    present = [c for c in ("sleep_debt_h", "recovery_tsleep_h") if c in df.columns]
+    if not present:
+        return _empty(line=True, title="Sleep debt — no rows")
+    d = _recovery_df(df, ["summary_date"])
+    m = d.melt(id_vars="summary_date", value_vars=present,
+               var_name="series", value_name="hours")
+    m = m.dropna()
+    if m.empty:
+        return _empty(line=True, title="Sleep debt — no rows")
+    return (
+        alt.Chart(m)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("summary_date:T", title="date"),
+            y=alt.Y("hours:Q", title="hours"),
+            color=alt.Color("series:N", title="series"),
+            tooltip=["summary_date", "series", "hours"],
+        )
+        .properties(
+            width=560, height=180,
+            title="Sleep debt (D) & nightly sleep (Tsleep) — hours",
         )
     )
 

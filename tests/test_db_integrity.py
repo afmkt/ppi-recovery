@@ -37,10 +37,30 @@ def _make_good(path) -> None:
 
 
 def _corrupt(path) -> None:
-    """Clobber a used b-tree page in the middle so integrity_check fails."""
-    with open(str(path), "r+b") as f:
-        f.seek(os.path.getsize(path) // 2)
-        f.write(b"\xff" * 256)
+    """Clobber bytes until ``quick_check`` actually fails.
+
+    A single fixed offset is layout-dependent: schema changes shift which page
+    sits at ``size//2``, and a blind clobber can land on an untraversed (or
+    free) page that quick_check never reads — the gate then correctly sees a
+    sound db and the test's premise silently breaks. So try a few offsets and
+    verify the corruption is detected before returning.
+    """
+    size = os.path.getsize(str(path))
+    offsets = [size // 2, 4096, size // 4, size - 8192]
+    for off in dict.fromkeys(o for o in offsets if 0 <= o <= size - 256):
+        with open(str(path), "r+b") as f:
+            f.seek(off)
+            f.write(b"\xff" * 256)
+        con = sqlite3.connect(str(path))
+        try:
+            detected = con.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+        except sqlite3.Error:
+            detected = True  # unreadable file counts as corrupt
+        finally:
+            con.close()
+        if detected:
+            return
+    raise AssertionError(f"could not corrupt {path} into a quick_check failure")
 
 
 def _backup(src, dst) -> None:
