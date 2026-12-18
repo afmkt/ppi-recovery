@@ -36,6 +36,7 @@ from newboom.boom_recovery import (
     weighted_mix,
     z_score,
 )
+from newboom.config import night_key
 from newboom.database import engine
 from newboom.model import (
     PPI,
@@ -402,6 +403,91 @@ def test_full_scoring_night_end_to_end():
         # Debt: full 8h night against an 8h target, from zero → 0.
         assert summ.sleep_debt_h == 0.0
         assert summ.recovery_computed_at is not None
+
+
+def test_night_settling_after_night_start_boundary_is_scored():
+    # Regression (2026-12-18, prod device C7:2C:06:26:6E:79): WindowMetrics key
+    # by night (night_key folds the 00:00–07:59 tail back to the previous
+    # date), but Sleep keys by its *settle* moment. A night settling at/after
+    # NIGHT_START_HOUR (08:00) keys to the wake-day while the bulk of its
+    # windows key to the previous night — selecting windows by
+    # ``night_date == target_date`` reads the *following* night's windows:
+    # coverage collapses to the post-08:00 sliver and every night is rejected
+    # as low_time_coverage, so no score is ever produced. Windows must be
+    # selected by overlap with the settled sleep interval instead.
+    night = date(2026, 6, 10)
+    did = _seed_device("RC:00:00:00:00:14")
+    settle = datetime(2026, 6, 10, 8, 40)  # ≥ 08:00 → Sleep.night_date = 06-10
+    total = int(8.0 * 3600)
+    bed = datetime(2026, 6, 10, 0, 30)  # interval 00:30 → 08:30 spans 08:00
+    with Session(engine) as s:
+        s.add(
+            Sleep(
+                device_id=did,
+                timezone="08:00",
+                time=settle,
+                sleep_onset_time=total + 600,  # bed = settle − onset = 00:30
+                awake_time=600,  # wake = settle − 10 min = 08:30
+                light_sleep_period=total // 2,
+                deep_sleep_period=total - total // 2,
+                other_sleep_period=0,
+                heart_rate_rest=55,
+            )
+        )
+        # Key the windows exactly as process_window_metrics does: the pre-08:00
+        # part of the sleep keys to 06-09, the post-08:00 part to 06-10.
+        for i, st in enumerate(_FULL_STATES):
+            ws = bed - timedelta(minutes=2) + timedelta(minutes=i)
+            s.add(
+                WindowMetric(
+                    device_id=did,
+                    night_date=night_key(ws),
+                    window_start=ws,
+                    window_end=ws + timedelta(minutes=5),
+                    window_mid_h=(i - 2) / 60.0,
+                    valid_ratio=1.0,
+                    rmssd_ms=45.0,
+                    ln_rmssd=LN45,
+                    lf=1.0,
+                    hf=1.0,
+                    lf_hf=1.2,
+                    hf_nu=0.45,
+                    state=st,
+                    is_sleep=True,
+                    fresh=False,
+                )
+            )
+        for k in range(60):
+            s.add(
+                PPI(
+                    device_id=did,
+                    time=bed + timedelta(seconds=480 * k),
+                    hr=55,
+                    spo2=950,
+                    ppi=1000,
+                    activity=ActivityState.LIGHT_SLEEP,
+                )
+            )
+        _seed_history(s, did, night, 14)
+        _seed_summary_row(s, did, night)
+        s.commit()
+
+    assert process_recovery_scores(did) == 1
+
+    with Session(engine) as s:
+        summ = s.exec(
+            select(DailySummary).where(DailySummary.summary_date == night)
+        ).first()
+        # Before the fix this was None: only the 08:00–08:30 tail (30 of 480
+        # min) overlapped the night-06-10 windows → 6% coverage →
+        # low_time_coverage. The overlap-selected windows tile the whole
+        # sleep interval → coverage 1.0 and the full 75 scenario score.
+        assert summ.recovery_score == 75
+        assert summ.recovery_time_coverage == approx(1.0)
+        assert summ.recovery_freq_coverage == approx(1.0)
+        assert abs(summ.recovery_lnrssd_val - LN45) < 1e-9
+        assert summ.recovery_sleep_hr_val == 55.0
+        assert summ.recovery_confidence == "formal"
 
 
 def test_freq_insufficient_falls_back_to_phys():

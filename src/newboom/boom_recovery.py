@@ -506,11 +506,22 @@ def compute_recovery(
         res.reason = "no_sleep_duration"
         return res
 
+    # Windows are keyed by night (night_key folds the 00:00–07:59 tail back to
+    # the previous date), but the Sleep record keys by its *settle* moment. A
+    # night settling at/after NIGHT_START_HOUR therefore keys to the wake-day
+    # while the bulk of its sleep windows key to the previous night — selecting
+    # by ``night_date == target_date`` would read the *following* night's
+    # windows and collapse coverage to the post-08:00 sliver (the 2026-12-18
+    # C7:2C:06:26:6E:79 outage: 12% coverage, every night rejected as
+    # low_time_coverage). Select by overlap with the settled sleep interval
+    # instead; ``_central_overlap_s`` does the exact per-window accounting and
+    # drops windows whose central minute misses the interval.
     windows = list(
         session.exec(
             select(WindowMetric)
             .where(WindowMetric.device_id == device_id)
-            .where(WindowMetric.night_date == target_date)
+            .where(col(WindowMetric.window_start) < wake)
+            .where(col(WindowMetric.window_end) > bed)
             .order_by(col(WindowMetric.window_start).asc())
         ).all()
     )
