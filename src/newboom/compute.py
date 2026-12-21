@@ -45,6 +45,7 @@ from newboom.model import (
     WindowMetric,
     WindowState,
 )
+from newboom.night_structure import smooth_lf_hf_median
 
 
 def clean_ppi_series(ppi_list: list[float]) -> list[float | None]:
@@ -305,20 +306,11 @@ def window_metrics_for_device(
         window_metrics: list[WindowMetric],
     ) -> None:
         """9-window rolling median of LF/HF, assigning the classified state to
-        each WindowMetric in place (per night, so smoothing stays within it)."""
-        lf_hfs = np.array(
-            [m.lf_hf if m.lf_hf is not None else np.nan for m in window_metrics],
-            dtype=float,
-        )
-        smoothed_lf_hf = np.full_like(lf_hfs, np.nan)
-        kernel_size = 9
-        half_k = kernel_size // 2
-        for i in range(len(lf_hfs)):
-            start = max(0, i - half_k)
-            end = min(len(lf_hfs), i + half_k + 1)
-            valid_slice = lf_hfs[start:end][~np.isnan(lf_hfs[start:end])]
-            if len(valid_slice) >= 3:
-                smoothed_lf_hf[i] = np.median(valid_slice)
+        each WindowMetric in place (per night, so smoothing stays within it).
+        The kernel lives in :mod:`newboom.night_structure`, shared with the
+        read-time recovery-structure API, so persisted labels and served
+        curves can never diverge."""
+        smoothed_lf_hf = smooth_lf_hf_median([m.lf_hf for m in window_metrics])
         for idx, metric in enumerate(window_metrics):
             metric.state = WindowState.from_float(smoothed_lf_hf[idx])
 
