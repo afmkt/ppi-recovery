@@ -749,6 +749,38 @@ def test_recovery_status_endpoint():
     assert data["stale"] is False
 
 
+def test_recovery_status_sleep_start():
+    """sleepStart = the night's bedtime off its main Sleep record, not the
+    recording start (recordStart). _seed_sleep settles at D+1 07:00 with an 8h
+    onset → bedtime D 23:00."""
+    did = _seed_device("RC:00:00:00:00:15")
+    night = datetime.now().date() - timedelta(days=1)
+    with Session(engine) as s:
+        _seed_sleep(s, did, night, 8.0)
+        s.add(DailySummary(device_id=did, summary_date=night, recovery_score=80))
+        s.commit()
+
+    r = client.get("/devices/RC:00:00:00:00:15/recovery_status")
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert data["sleepStart"] == f"{night.isoformat()} 23:00:00"
+
+
+def test_recovery_status_sleep_start_null_without_sleep_record():
+    """A settled DailySummary but no Sleep record → bedtime undeterminable (§10):
+    sleepStart is null, never a guess."""
+    did = _seed_device("RC:00:00:00:00:16")
+    night = datetime.now().date() - timedelta(days=1)
+    with Session(engine) as s:
+        s.add(DailySummary(device_id=did, summary_date=night, recovery_score=None))
+        s.commit()
+
+    r = client.get("/devices/RC:00:00:00:00:16/recovery_status")
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert data["sleepStart"] is None
+
+
 def test_recovery_status_band_boundaries():
     did = _seed_device("RC:00:00:00:00:11")
     from newboom.boom.recovery import recovery_band

@@ -290,6 +290,24 @@ def _sleep_interval(rec: Sleep) -> tuple[datetime, datetime]:
     return bed, wake
 
 
+def night_sleep_start(
+    session: Session, device_id: int, night: date
+) -> datetime | None:
+    """The night's sleep onset (bedtime), or ``None`` when undeterminable.
+
+    Bedtime = ``Sleep.time − sleep_onset_time`` off the night's main ``Sleep``
+    record (:func:`_main_sleep_record`) — the same interval the score is built
+    over (§5/§10). ``None`` when the night has no settled ``Sleep`` record: §10
+    forbids asserting a sleep start/end without one, so the API surfaces null
+    rather than a guess.
+    """
+    rec = _main_sleep_record(session, device_id, night)
+    if rec is None:
+        return None
+    bed, _wake = _sleep_interval(rec)
+    return bed
+
+
 def _low_ratio_episodes(windows: list[WindowMetric], ov: list[float]) -> list[float]:
     """§5.2 episode lengths (seconds) of consecutive low-LF/HF windows inside
     the sleep interval. Awake windows, time gaps > 1.8× the median step and any
