@@ -18,7 +18,7 @@ from newboom.config import (
     STALE_WINDOW_DAYS,
 )
 from newboom.database import get_session
-from newboom.model import DailySummary, Device, MinuteMetric, Sleep
+from newboom.model import PPI, DailySummary, Device, MinuteMetric, Sleep
 
 router = APIRouter(tags=["负荷"])
 
@@ -57,8 +57,14 @@ class LoadStatusData(StaleFields):
     loadProgress: int = Field(default=0, description="负荷进度百分比 0-100")
     avgLoad: int = Field(default=0, description="平均负荷")
     restingHeartRate: int = Field(default=0, description="静息心率 bpm")
-    steps: int = Field(default=0, description="步数")
-    calories: int = Field(default=0, description="卡路里")
+    steps: int = Field(
+        default=0,
+        description="当日累计步数（设备原始值，取当日最后一条 PPI）",
+    )
+    calories: int = Field(
+        default=0,
+        description="当日累计卡路里，设备原始值 ×100：42350 = 423.50 kcal（口径同 spo2）",
+    )
     realtimeLoadData: list[TimePoint] = Field(
         default_factory=list, description="当日实时负荷数据"
     )
@@ -274,17 +280,35 @@ def _load_status_data(
 
     rhr = current_resting_hr(summary)
 
-    minutes = _minutes(session, device.id if device.id is not None else -1, day)
-    window = _sleep_window(session, device.id if device.id is not None else -1, day)
+    device_id = device.id if device.id is not None else -1
+    minutes = _minutes(session, device_id, day)
+    window = _sleep_window(session, device_id, day)
 
-    steps = sum((m.steps or 0) for m in minutes)
-    calories = round(sum((m.calories or 0.0) for m in minutes))
+    # steps/calories: the device's daily-cumulative counters (new-interface-1.md
+    # §1). Every per-second row carries the same day's running total, so the
+    # day's last record is its final total ("后端取当日最后一条"). Scoped to the
+    # *calendar* day: the counters reset at device-local midnight, unlike the
+    # night-keyed [08:00, 08:00) window the curve fields bucket by — taking the
+    # night window's last row would report the next day's near-zero overnight
+    # counter. ``calorie`` stays device-raw ×100 (42350 = 423.50 kcal), the
+    # spo2 convention: the display layer folds it back. No row / NULL → 0.
+    day_start = datetime(day.year, day.month, day.day)
+    last_ppi = session.exec(
+        select(PPI)
+        .where(PPI.device_id == device_id)
+        .where(col(PPI.time) >= day_start)
+        .where(col(PPI.time) < day_start + timedelta(days=1))
+        .order_by(col(PPI.time).desc())
+        .limit(1)
+    ).first()
+    steps = (last_ppi.steps or 0) if last_ppi else 0
+    calories = (last_ppi.calorie or 0) if last_ppi else 0
 
     # totalLoad / loadProgress: the day's actual accumulated total load (spec §7:
     # S1 + tss — the same value the realtime curve and /load_trend carry, and the
     # value §1.1 /go reports as healthStatus.load). NOT load_score — a fixed 65
     # status default in temporary mode. See :func:`day_total_load`.
-    total_load = day_total_load(session, device.id if device.id is not None else -1, summary)
+    total_load = day_total_load(session, device_id, summary)
 
     # avgLoad: the day's mean HR, excluding the sleep phase (spec "除去睡眠阶段").
     hr_values = [
@@ -327,8 +351,11 @@ async def get_load_status(
     :func:`newboom.boom.staleness.current_resting_hr` (today's
     ``rest_heart_rate_val``, else the 7-day ``rest_heart_rate_avg`` baseline —
     the display value; the load *math* still uses :func:`_hr_rest`).
-    ``steps`` / ``calories`` sum the day's ``MinuteMetric``. The per-minute
-    curves and zone breakdowns come from ``MinuteMetric``: ``realtimeLoadData``
+    ``steps`` / ``calories`` are the device's daily-cumulative counters from
+    the day's last PPI record (new-interface-1.md §1, calendar-day scoped;
+    ``calories`` stays device-raw ×100: 42350 = 423.50 kcal, the spo2
+    convention). The per-minute curves and zone breakdowns come from
+    ``MinuteMetric``: ``realtimeLoadData``
     is the cumulative total load, ``heartRateZoneData`` the per-hour HR trend,
     ``heartRateZoneItems`` the zone distribution, ``loadZones`` the per-minute
     classification. ``avgLoad`` is the day's mean HR excluding the sleep phase.

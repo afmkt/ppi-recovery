@@ -84,6 +84,12 @@ class PPI(SQLModel, table=True):
     ppi_clean: float | None = Field(default=None)
     fresh: bool = Field(default=True, index=True)
     activity: ActivityState = Field()
+    # Daily-cumulative activity counters (new-interface-1.md §1): every per-second
+    # row carries the same day's running total, so consumers take the day's last
+    # value. Both are device-raw: ``calorie`` is ×100 (42350 = 423.50 kcal).
+    # NULL = the row predates the fields (or old firmware didn't send them).
+    steps: int | None = Field(default=None)
+    calorie: int | None = Field(default=None)
     device_id: int = Field(foreign_key="device.id")
     device: Device = Relationship(back_populates="ppi")
     __table_args__ = (UniqueConstraint("device_id", "time", name="uix_device_time"),)

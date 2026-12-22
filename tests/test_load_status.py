@@ -16,7 +16,7 @@ from sqlmodel import Session
 
 from newboom.api import app
 from newboom.database import engine
-from newboom.model import DailySummary, Device, MinuteMetric
+from newboom.model import PPI, DailySummary, Device, MinuteMetric
 
 client = TestClient(app)  # bare client: no lifespan, so the worker loop never starts
 
@@ -59,6 +59,25 @@ def _seed_minute(
                 s1_load=total_load,
                 tss_load=0.0,
                 load_delta=0.0,
+            )
+        )
+        s.commit()
+
+
+def _seed_ppi(
+    device_id: int, ts: datetime, steps: int | None, calorie: int | None
+) -> None:
+    with Session(engine) as s:
+        s.add(
+            PPI(
+                device_id=device_id,
+                time=ts,
+                hr=60,
+                spo2=950,
+                ppi=900,
+                activity=1,
+                steps=steps,
+                calorie=calorie,
             )
         )
         s.commit()
@@ -164,3 +183,57 @@ def test_go_load_matches_load_status_total_load_in_progress():
     ls_load = ls.json()["data"]["totalLoad"]
     assert go_load == ls_load == 127
     assert go_load != 65
+
+
+# --- §5.1 steps/calories: daily-cumulative PPI counters ---------------------
+
+
+def test_steps_calories_from_last_ppi_record_of_the_day():
+    # Every per-second row carries the same day's running total; the endpoint
+    # reports the day's last record ("后端取当日最后一条"). ``calories`` stays
+    # device-raw ×100 (42350 = 423.50 kcal), the spo2 convention.
+    did = _seed_device("LS:00:00:00:00:07")
+    d = date(2026, 11, 11)
+    _seed_summary(did, d, load_score=65, total_load=150.4)
+    _seed_ppi(did, datetime(2026, 11, 11, 8, 0, 0), 100, 500)
+    _seed_ppi(did, datetime(2026, 11, 11, 12, 30, 0), 4200, 21000)
+    _seed_ppi(did, datetime(2026, 11, 11, 23, 59, 59), 8312, 42350)
+    r = client.get(
+        "/devices/LS:00:00:00:00:07/load_status", params={"date": "2026-11-11"}
+    )
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert data["steps"] == 8312
+    assert data["calories"] == 42350
+
+
+def test_steps_calories_scoped_to_calendar_day_not_night_window():
+    # The queried day is night-keyed [D 08:00, D+1 08:00), but the counters
+    # reset at device-local midnight: D's last record (23:59) is D's final
+    # total. D+1's near-zero overnight rows must not shadow it.
+    did = _seed_device("LS:00:00:00:00:08")
+    d = date(2026, 11, 11)
+    _seed_summary(did, d, load_score=65, total_load=150.4)
+    _seed_ppi(did, datetime(2026, 11, 11, 23, 59, 59), 8312, 42350)
+    _seed_ppi(did, datetime(2026, 11, 12, 7, 59, 59), 12, 60)  # next day
+    r = client.get(
+        "/devices/LS:00:00:00:00:08/load_status", params={"date": "2026-11-11"}
+    )
+    data = r.json()["data"]
+    assert data["steps"] == 8312
+    assert data["calories"] == 42350
+
+
+def test_steps_calories_zero_without_device_counters():
+    # Old-firmware rows (NULL steps/calorie) and days without PPI both report
+    # 0 — never a fabricated value.
+    did = _seed_device("LS:00:00:00:00:09")
+    d = date(2026, 11, 11)
+    _seed_summary(did, d, load_score=65, total_load=150.4)
+    _seed_ppi(did, datetime(2026, 11, 11, 10, 0, 0), None, None)
+    r = client.get(
+        "/devices/LS:00:00:00:00:09/load_status", params={"date": "2026-11-11"}
+    )
+    data = r.json()["data"]
+    assert data["steps"] == 0
+    assert data["calories"] == 0

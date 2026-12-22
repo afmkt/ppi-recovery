@@ -330,6 +330,13 @@ _NEW_COLUMNS: dict[str, dict[str, str]] = {
     "windowmetric": {
         "is_sleep": "BOOLEAN",
     },
+    "ppi": {
+        # new-interface-1.md §1: daily-cumulative steps / calories on every
+        # per-second row (device raw; calorie ×100). Nullable — rows ingested
+        # before the fields existed stay NULL.
+        "steps": "INTEGER",
+        "calorie": "INTEGER",
+    },
 }
 
 

@@ -1,8 +1,9 @@
 """10.x 蓝牙数据上传 — ``/upload/ppi`` & ``/upload/sleep``.
 
-The §10 request shapes are superseded by ``docs/new-interface.md``:
+The §10 request shapes are superseded by ``docs/new-interface-1.md``:
 ``/upload/ppi`` carries the per-second sleep detail (``activity``) plus
-``hr`` / ``spo2`` / ``ppi``; ``/upload/sleep`` carries the one-per-night
+``hr`` / ``spo2`` / ``ppi`` and the daily-cumulative ``steps`` / ``calorie``
+(device raw; ``calorie`` ×100); ``/upload/sleep`` carries the one-per-night
 summary (onset/awake + three stage durations + resting HR). ``spo2`` is the
 device raw value (x10); ``spo2 == 0`` means the device gave no sample that
 second (the per-second history has no spo2 field, only the broadcast does).
@@ -82,6 +83,8 @@ def apply_ppi_upload(session: Session, req: PPIUploadRequest) -> None:
                 spo2=row.spo2,
                 ppi=row.ppi,
                 activity=row.activity,
+                steps=row.steps,
+                calorie=row.calorie,
                 device_id=device.id or 0,
             )
             .on_conflict_do_update(
@@ -91,6 +94,8 @@ def apply_ppi_upload(session: Session, req: PPIUploadRequest) -> None:
                     "spo2": row.spo2,
                     "ppi": row.ppi,
                     "activity": row.activity,
+                    "steps": row.steps,
+                    "calorie": row.calorie,
                     "fresh": True,
                 },
             )
@@ -171,6 +176,8 @@ async def get_ppi(
                 spo2=r.spo2,
                 ppi=r.ppi,
                 activity=r.activity,
+                steps=r.steps,
+                calorie=r.calorie,
             )
             for r in rows
         ],

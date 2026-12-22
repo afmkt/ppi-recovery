@@ -225,7 +225,7 @@ def test_reingest_applies_post_backup_uploads(tmp_path):
             device="D",
             address="AA:BB:CC:DD:EE:01",
             timezone="08:00",
-            datas=[{"time": "2026-01-02 03:00:00", "hr": 70, "spo2": 960, "ppi": 900, "activity": 1}],
+            datas=[{"time": "2026-01-02 03:00:00", "hr": 70, "spo2": 960, "ppi": 900, "activity": 1, "steps": 8312, "calorie": 42350}],
         ),
         bm + 1,
     )
@@ -253,7 +253,11 @@ def test_reingest_applies_post_backup_uploads(tmp_path):
     ppi, sleep, skipped = reingest_uploads_after(eng, str(updir), bm)
     assert (ppi, sleep, skipped) == (1, 1, 0)
     with Session(eng) as s:
-        assert s.exec(select(PPI)).first() is not None
+        ppi_row = s.exec(select(PPI)).first()
+        assert ppi_row is not None
+        # the new cumulative counters survive the JSON archive -> re-ingest round trip
+        assert ppi_row.steps == 8312
+        assert ppi_row.calorie == 42350
         assert s.exec(select(Sleep)).first() is not None
 
 

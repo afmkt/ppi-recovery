@@ -33,12 +33,18 @@ router = APIRouter()
             "hr": 62, 
             "spo2": 950, 
             "ppi": 980, 
-            "activity": 1 
+            "activity": 1,
+            "steps": 8312,
+            "calorie": 42350
         }
     ]
 }
 
-see docs/new-interface.md for the new interface design
+see docs/new-interface-1.md for the new interface design
+
+``steps`` / ``calorie`` are optional daily-cumulative device-raw counters
+(``calorie`` ×100: 42350 = 423.50 kcal); rows without them (old firmware)
+store NULL.
 """
 
 
@@ -48,6 +54,10 @@ class PPIRow(BaseModel):
     spo2: int
     ppi: int
     activity: ActivityState
+    # Daily-cumulative, device raw (new-interface-1.md §1). Optional so an
+    # old-firmware payload without the fields still validates; stored as NULL.
+    steps: int | None = None
+    calorie: int | None = None
 
 
 class PPIUploadRequest(BaseModel):
@@ -124,6 +134,8 @@ async def upload_ppi(
                     spo2=row.spo2,
                     ppi=row.ppi,
                     activity=row.activity,
+                    steps=row.steps,
+                    calorie=row.calorie,
                     device_id=device_id,
                 )
                 .on_conflict_do_update(
@@ -133,6 +145,8 @@ async def upload_ppi(
                         "spo2": row.spo2,
                         "ppi": row.ppi,
                         "activity": row.activity,
+                        "steps": row.steps,
+                        "calorie": row.calorie,
                         "fresh": True,
                     },
                 )
