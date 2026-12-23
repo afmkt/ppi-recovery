@@ -194,6 +194,9 @@ def test_readiness_carries_gap(monkeypatch):
 def test_sleep_trend_carries_gap():
     did = _seed_device("CF:00:00:00:00:05")
     # Two nights with a 3-day gap between them; the gap should be carried.
+    # Records carry a real interval (bed 21:00 → wake 22:30 around a 23:00
+    # settle): degenerate bed==wake records are firmware artifacts and are
+    # excluded from night selection (see newboom.boom.nights).
     with Session(engine) as s:
         for d in (date(2026, 10, 1), date(2026, 10, 5)):
             s.add(
@@ -201,8 +204,8 @@ def test_sleep_trend_carries_gap():
                     device_id=did,
                     timezone="08:00",
                     time=datetime(d.year, d.month, d.day, 23, 0),
-                    sleep_onset_time=0,
-                    awake_time=0,
+                    sleep_onset_time=2 * 3600,
+                    awake_time=1800,
                     light_sleep_period=3600,
                     deep_sleep_period=1800,
                     other_sleep_period=600,

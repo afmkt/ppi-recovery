@@ -23,7 +23,7 @@ from sqlmodel import Session
 
 from newboom.api import app
 from newboom.database import engine
-from newboom.model import DailySummary, Device, WindowMetric, WindowState
+from newboom.model import DailySummary, Device, Sleep, WindowMetric, WindowState
 from newboom.night_structure import merge_state_segments, smooth_lf_hf_median
 
 client = TestClient(app)  # bare client: no lifespan, so the worker loop never starts
@@ -91,12 +91,43 @@ def _seed_windows(
             t += timedelta(minutes=gap_min)
 
 
+def _seed_sleep_covering(
+    session: Session,
+    device_id: int,
+    night: date,
+    *,
+    bed_hhmm: tuple[int, int] = (22, 0),
+    span_min: int = 35,
+) -> None:
+    """A settled ``Sleep`` record covering the seeded windows: bed at
+    ``bed_hhmm`` on *night*, wake = settle = bed + ``span_min`` (``awake_time=0``).
+    The chart is anchored to this record's ``[bed, wake]`` interval, so the
+    seeded windows (22:00 + 1-min steps, 5-min span) all overlap it.
+    """
+    bed = datetime(night.year, night.month, night.day, *bed_hhmm)
+    settle = bed + timedelta(minutes=span_min)
+    session.add(
+        Sleep(
+            device_id=device_id,
+            timezone="08:00",
+            time=settle,
+            sleep_onset_time=span_min * 60,
+            awake_time=0,
+            light_sleep_period=span_min * 30,
+            deep_sleep_period=span_min * 30,
+            other_sleep_period=0,
+            heart_rate_rest=55,
+        )
+    )
+
+
 def _seed_night(
     mac: str, lf_hf: list[float | None], *, night: date = NIGHT, tz: str = "08:00", **win_kw
 ) -> int:
     did = _seed_device(mac, tz=tz)
     with Session(engine) as s:
         _seed_windows(s, did, night, lf_hf, **win_kw)
+        _seed_sleep_covering(s, did, night)
         s.commit()
     return did
 
@@ -357,20 +388,35 @@ def test_nested_structure_matches_standalone_endpoint():
     assert card["structure"] == standalone  # one payload, two surfaces
 
 
-def test_chart_without_score_when_night_unsettled():
-    # 图表可用性 ≠ 评分可用性: windows exist but no DailySummary yet →
-    # score stays null (暂不评分) while the structure renders.
+def test_chart_without_score_when_summary_row_missing():
+    # Record settled but no DailySummary row yet → chart renders, score stays
+    # null (暂不评分): 图表可用性 ≠ 评分可用性.
     _seed_night("RS:00:00:00:00:07", THREE_RUNS)
     card = client.get("/devices/RS:00:00:00:00:07/recovery_status").json()["data"]
     assert card["score"] is None
     assert card["structure"]["summary"]["restorativeSleepMin"] == 10.0
 
 
-def test_default_date_is_latest_night():
+def test_no_chart_without_settled_record():
+    # Windows exist but no Sleep record → nothing anchors the night → no chart
+    # and no score (the night is unsettled; there is no [bed, wake] to chart).
+    did = _seed_device("RS:00:00:00:00:11", tz="08:00")
+    with Session(engine) as s:
+        _seed_windows(s, did, NIGHT, THREE_RUNS)
+        s.commit()
+    assert _get_structure("RS:00:00:00:00:11", date=NIGHT.isoformat()) is None
+    card = client.get("/devices/RS:00:00:00:00:11/recovery_status").json()["data"]
+    assert card["structure"] is None
+    assert card["score"] is None
+
+
+def test_default_date_is_latest_settled_night():
     did = _seed_device("RS:00:00:00:00:08", tz="08:00")
     with Session(engine) as s:
         _seed_windows(s, did, NIGHT - timedelta(days=1), [2.0] * 6)
+        _seed_sleep_covering(s, did, NIGHT - timedelta(days=1))
         _seed_windows(s, did, NIGHT, [1.0] * 6)
+        _seed_sleep_covering(s, did, NIGHT)
         s.commit()
     data = _get_structure("RS:00:00:00:00:08")
     assert data["date"] == NIGHT.isoformat()

@@ -12,11 +12,19 @@ Two surfaces serve this one payload (both in :mod:`newboom.boom.recovery`):
 ``GET /devices/{address}/recovery_structure`` and the nested ``structure``
 field of ``GET /devices/{address}/recovery_status``.
 
-Statistical basis (PDF §04 统计边界): the whole night record — no sleep-interval
-intersection, no awake exclusion. This deliberately differs from the score-side
-``DailySummary.recovery_sleep_duration_min`` (docx §5/§10, sleep interval only);
-the two numbers must never be conflated, and switching this chart to the sleep
-interval is a documented future definition change, not a bug fix.
+Statistical basis: the night's **sleep interval** ``[bed, wake]`` off its main
+``Sleep`` record — the same interval the recovery score is built over, so the
+card's curve, segments and ``restorativeSleepMin`` describe exactly the night
+the score describes. This replaces the former whole-record basis (PDF §04
+统计边界: windows keyed by ``WindowMetric.night_date``): the 08:00 fold splits
+nights that straddle it across buckets, so the keyed windows were not the
+night being scored (live regression: device C7:2C:06:26:6E:79's chart rendered
+the wake day's daytime). Windows are selected by overlap with the interval —
+the same rule the scoring side uses. ``restorativeSleepMin`` and the score-side
+``DailySummary.recovery_sleep_duration_min`` now share the interval; their
+algorithms still differ (LF/HF band classification vs rest-ratio accounting),
+so the two numbers can still differ, but they are no longer on different
+periods.
 """
 
 from __future__ import annotations
@@ -25,10 +33,10 @@ from datetime import date
 
 import numpy as np
 from pydantic import BaseModel, Field
-from sqlalchemy import func
 from sqlmodel import Session, col, select
 
-from newboom.model import WindowMetric, WindowState
+from newboom.boom.nights import record_bounds
+from newboom.model import Sleep, WindowMetric, WindowState
 from newboom.night_structure import merge_state_segments, smooth_lf_hf_median
 
 # Fixed key order for the per-state maps in the summary.
@@ -61,9 +69,9 @@ class StructureSummary(BaseModel):
 
     restorativeSleepMin: float | None = Field(
         default=None,
-        description="恢复性睡眠时长（分钟）：整晚副交感主导片段累计（未舍入）。"
-        "null = 整晚无有效分类（显示“暂无有效数据”）；0 = 有有效分类但无蓝色片段。"
-        "口径为整段夜间记录（PDF §04），与睡眠页 recoverySleepDuration（睡眠区间口径）不同",
+        description="恢复性睡眠时长（分钟）：睡眠区间 [bed, wake] 内副交感主导片段累计（未舍入）。"
+        "null = 无有效分类（显示“暂无有效数据”）；0 = 有有效分类但无蓝色片段。"
+        "口径与恢复评分一致（睡眠区间）：与睡眠页 recoverySleepDuration 同期、算法不同",
     )
     parasympatheticH: float | None = Field(
         default=None,
@@ -147,29 +155,30 @@ class NightStructure(BaseModel):
     )
 
 
-def latest_window_night(session: Session, device_id: int) -> date | None:
-    """The most recent ``night_date`` carrying ``WindowMetric`` rows."""
-    return session.exec(
-        select(func.max(WindowMetric.night_date)).where(
-            WindowMetric.device_id == device_id
-        )
-    ).first()
-
-
 def load_night_structure(
-    session: Session, device_id: int, night: date, tz: str | None = None
+    session: Session, device_id: int, rec: Sleep, night: date, tz: str | None = None
 ) -> NightStructure | None:
-    """Build one night's chart payload; ``None`` when the night has no windows.
+    """Build one night's chart payload over its sleep interval ``[bed, wake]``.
+
+    *rec* is the night's main settled ``Sleep`` record (see
+    :mod:`newboom.boom.nights`); windows are selected by overlap with the
+    interval — the same rule the scoring side uses — and ``None`` is returned
+    when the record is degenerate or the night has no windows.
 
     States are re-derived from the raw ``lf_hf`` series with the shared kernel
     (same maths that produced the persisted ``WindowMetric.state``), so the
     curve, the segments and the summary are always mutually consistent — even
     for nights still accumulating windows.
     """
+    bounds = record_bounds(rec)
+    if bounds is None:
+        return None
+    bed, wake = bounds
     windows = session.exec(
         select(WindowMetric)
         .where(WindowMetric.device_id == device_id)
-        .where(WindowMetric.night_date == night)
+        .where(col(WindowMetric.window_start) < wake)
+        .where(col(WindowMetric.window_end) > bed)
         .order_by(col(WindowMetric.window_start).asc())
     ).all()
     if not windows:

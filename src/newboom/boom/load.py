@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from newboom.boom.schemas import BoomResponse, DatePoint, StaleFields, TimePoint
@@ -59,11 +60,12 @@ class LoadStatusData(StaleFields):
     restingHeartRate: int = Field(default=0, description="静息心率 bpm")
     steps: int = Field(
         default=0,
-        description="当日累计步数（设备原始值，取当日最后一条 PPI）",
+        description="当日累计步数（设备原始值；设备日 [08:00, 08:00) 内广播秒累计值的最大值，"
+        "历史补零秒不影响）",
     )
     calories: int = Field(
         default=0,
-        description="当日累计卡路里，设备原始值 ×100：42350 = 423.50 kcal（口径同 spo2）",
+        description="当日累计卡路里，设备原始值（口径同 spo2，展示层折算；见 new-interface-1.md §1 ×100 说明）",
     )
     realtimeLoadData: list[TimePoint] = Field(
         default_factory=list, description="当日实时负荷数据"
@@ -284,25 +286,28 @@ def _load_status_data(
     minutes = _minutes(session, device_id, day)
     window = _sleep_window(session, device_id, day)
 
-    # steps/calories: the device's daily-cumulative counters (new-interface-1.md
-    # §1). Every per-second row carries the same day's running total, so the
-    # day's last record is its final total ("后端取当日最后一条"). Scoped to the
-    # *calendar* day: the counters reset at device-local midnight, unlike the
-    # night-keyed [08:00, 08:00) window the curve fields bucket by — taking the
-    # night window's last row would report the next day's near-zero overnight
-    # counter. ``calorie`` stays device-raw ×100 (42350 = 423.50 kcal), the
-    # spo2 convention: the display layer folds it back. No row / NULL → 0.
-    day_start = datetime(day.year, day.month, day.day)
-    last_ppi = session.exec(
-        select(PPI)
+    # steps/calorie: the device's daily-cumulative counters
+    # (new-interface-1.md §1). Verified on live data: the counters roll over
+    # at device-local 08:00 — one sustained reset per device-day, none at
+    # midnight (the firmware's quota day is UTC-keyed; tz=08:00 → local
+    # 08:00) — and only broadcast seconds carry them: vital-history backfill
+    # seconds ("补缺秒", §3.1) store 0/0. So read the device-day window
+    # [day 08:00, day+1 08:00) — the same night-keyed day the curve fields
+    # bucket by — and take the running max, which ignores the backfill zeros
+    # and lands on the day's final total. (The calendar-day "last row" read
+    # this replaces could pick up a backfilled zero — reporting 0 steps for a
+    # 12k-step day — or, after 08:00, the previous device-day's tail.)
+    # ``calorie`` stays device-raw (the display layer folds it; see the ×100
+    # caveat in new-interface-1.md §1). No row / NULL → 0.
+    day_start = datetime(day.year, day.month, day.day, NIGHT_START_HOUR)
+    steps_max, calorie_max = session.exec(
+        select(func.max(PPI.steps), func.max(PPI.calorie))
         .where(PPI.device_id == device_id)
         .where(col(PPI.time) >= day_start)
         .where(col(PPI.time) < day_start + timedelta(days=1))
-        .order_by(col(PPI.time).desc())
-        .limit(1)
-    ).first()
-    steps = (last_ppi.steps or 0) if last_ppi else 0
-    calories = (last_ppi.calorie or 0) if last_ppi else 0
+    ).one()
+    steps = steps_max or 0
+    calories = calorie_max or 0
 
     # totalLoad / loadProgress: the day's actual accumulated total load (spec §7:
     # S1 + tss — the same value the realtime curve and /load_trend carry, and the
@@ -351,10 +356,13 @@ async def get_load_status(
     :func:`newboom.boom.staleness.current_resting_hr` (today's
     ``rest_heart_rate_val``, else the 7-day ``rest_heart_rate_avg`` baseline —
     the display value; the load *math* still uses :func:`_hr_rest`).
-    ``steps`` / ``calories`` are the device's daily-cumulative counters from
-    the day's last PPI record (new-interface-1.md §1, calendar-day scoped;
-    ``calories`` stays device-raw ×100: 42350 = 423.50 kcal, the spo2
-    convention). The per-minute curves and zone breakdowns come from
+    ``steps`` / ``calories`` are the device's daily-cumulative counters:
+    the running max of the counter-carrying (broadcast) seconds inside the
+    device-day window [day 08:00, day+1 08:00) — the counters roll over at
+    08:00 device-local (verified on live data), and vital-history backfill
+    seconds store 0/0, so a last-row read would often report 0 (see the
+    comment in :func:`_load_status_data`). ``calories`` stays device-raw.
+    The per-minute curves and zone breakdowns come from
     ``MinuteMetric``: ``realtimeLoadData``
     is the cumulative total load, ``heartRateZoneData`` the per-hour HR trend,
     ``heartRateZoneItems`` the zone distribution, ``loadZones`` the per-minute

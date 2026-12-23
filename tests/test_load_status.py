@@ -188,10 +188,11 @@ def test_go_load_matches_load_status_total_load_in_progress():
 # --- §5.1 steps/calories: daily-cumulative PPI counters ---------------------
 
 
-def test_steps_calories_from_last_ppi_record_of_the_day():
-    # Every per-second row carries the same day's running total; the endpoint
-    # reports the day's last record ("后端取当日最后一条"). ``calories`` stays
-    # device-raw ×100 (42350 = 423.50 kcal), the spo2 convention.
+def test_steps_calories_device_day_running_max():
+    # The counters are daily-cumulative; the endpoint reports the day's total
+    # as the running max of the counter-carrying seconds inside the device-day
+    # window [D 08:00, D+1 08:00). ``calories`` stays device-raw (42350 =
+    # 423.50 kcal per new-interface-1.md §1), the spo2 convention.
     did = _seed_device("LS:00:00:00:00:07")
     d = date(2026, 11, 11)
     _seed_summary(did, d, load_score=65, total_load=150.4)
@@ -207,21 +208,35 @@ def test_steps_calories_from_last_ppi_record_of_the_day():
     assert data["calories"] == 42350
 
 
-def test_steps_calories_scoped_to_calendar_day_not_night_window():
-    # The queried day is night-keyed [D 08:00, D+1 08:00), but the counters
-    # reset at device-local midnight: D's last record (23:59) is D's final
-    # total. D+1's near-zero overnight rows must not shadow it.
+def test_steps_calories_device_day_window_not_calendar_day():
+    # Verified on live data: the counters roll over at device-local 08:00 —
+    # NOT midnight — and only broadcast seconds carry them (vital-history
+    # backfill seconds store 0/0, new-interface-1.md §3.1). So the read is the
+    # running max inside [D 08:00, D+1 08:00): a counter carrying midnight is
+    # still D's total, a backfilled zero cannot blank the day, and D+1's
+    # near-zero post-reset rows cannot shadow it.
     did = _seed_device("LS:00:00:00:00:08")
     d = date(2026, 11, 11)
     _seed_summary(did, d, load_score=65, total_load=150.4)
+    _seed_ppi(did, datetime(2026, 11, 11, 12, 0, 0), 4200, 21000)
+    _seed_ppi(did, datetime(2026, 11, 11, 20, 0, 0), 0, 0)  # backfilled second
     _seed_ppi(did, datetime(2026, 11, 11, 23, 59, 59), 8312, 42350)
-    _seed_ppi(did, datetime(2026, 11, 12, 7, 59, 59), 12, 60)  # next day
+    _seed_ppi(did, datetime(2026, 11, 12, 7, 59, 59), 8400, 42500)  # still D's day
+    _seed_ppi(did, datetime(2026, 11, 12, 8, 1, 0), 3, 15)  # post-reset → D+1
     r = client.get(
         "/devices/LS:00:00:00:00:08/load_status", params={"date": "2026-11-11"}
     )
     data = r.json()["data"]
-    assert data["steps"] == 8312
-    assert data["calories"] == 42350
+    assert data["steps"] == 8400
+    assert data["calories"] == 42500
+    # The next device-day starts at its own 08:00 reset.
+    _seed_summary(did, date(2026, 11, 12), load_score=65, total_load=10.0)
+    r = client.get(
+        "/devices/LS:00:00:00:00:08/load_status", params={"date": "2026-11-12"}
+    )
+    data = r.json()["data"]
+    assert data["steps"] == 3
+    assert data["calories"] == 15
 
 
 def test_steps_calories_zero_without_device_counters():

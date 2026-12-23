@@ -8,29 +8,31 @@ score onto the doc §9 display bands. ``score`` is ``None`` — never 0 — when
 night has insufficient data (§8/§10); ``confidence`` / ``baselineNights`` /
 coverage ratios tell the UI why.
 
+One night, one period: both endpoints resolve their target through
+:func:`newboom.boom.nights.resolve_target` (default: the latest settled night)
+and describe it with every field — the score decomposition from that night's
+``DailySummary`` row, ``tsleepH`` / ``sleepStart`` / ``structure`` from the
+night's main ``Sleep`` record and its ``[bed, wake]`` sleep interval, the same
+period the score is built over. A night without a settled record scores
+nothing and charts nothing; a settled night whose summary row is not written
+yet still charts while the score waits.
+
 ``recovery_structure`` (and the same payload nested as ``structure`` on the
 card) serves the 夜间自主状态 chart of docs/recovery_status_ui.pdf — the docx
 §11 "Recovery Process" output on a minute-to-hour scale. It is computed at read
-time from ``WindowMetric`` rows (:mod:`newboom.boom.recovery_structure`), so a
-night that has not settled yet still charts while its score stays ``null``.
+time from ``WindowMetric`` rows overlapping the sleep interval (:mod:`newboom.boom.recovery_structure`).
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime
-
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlmodel import Session, col, select
+from sqlmodel import Session, select
 
-from newboom.boom.recovery_structure import (
-    NightStructure,
-    latest_window_night,
-    load_night_structure,
-)
+from newboom.boom.nights import record_bounds, resolve_target
+from newboom.boom.recovery_structure import NightStructure, load_night_structure
 from newboom.boom.schemas import BoomMessage, BoomResponse, StaleFields
 from newboom.boom.staleness import mark_stale
-from newboom.boom_recovery import night_sleep_start
 from newboom.config import (
     DEFAULT_SLEEP_TARGET_H,
     RECOVERY_COVERAGE_GOOD,
@@ -38,7 +40,7 @@ from newboom.config import (
     recovery_band,
 )
 from newboom.database import get_session
-from newboom.model import DailySummary, Device
+from newboom.model import Device
 
 router = APIRouter(tags=["恢复分数"])
 
@@ -94,8 +96,9 @@ class RecoveryStatusData(StaleFields):
     structure: NightStructure | None = Field(
         default=None,
         description="夜间自主结构图表数据（docs/recovery_status_ui.pdf：LF/HF 曲线 + 色带片段 "
-        "+ restorative_sleep_min 汇总）；null = 该夜无窗口数据。与评分独立：未结算的夜可以有"
-        "图表而 score 仍为 null。与 /recovery_structure 返回同一载荷",
+        "+ restorative_sleep_min 汇总）；口径 = 该夜主睡眠记录的 [bed, wake] 睡眠区间，与评分同期。"
+        "null = 该夜无已结算睡眠记录或区间内无窗口数据。已结算但评分未出的夜可以有图表而 score "
+        "仍为 null。与 /recovery_structure 返回同一载荷",
     )
 
 
@@ -105,12 +108,6 @@ class RecoveryStatusData(StaleFields):
 
 def _coverage_pct(value: float | None) -> float | None:
     return round(value * 100, 2) if value is not None else None
-
-
-def _sleep_start_str(session: Session, device_id: int, night: date) -> str | None:
-    """该夜入睡时刻字符串（与 structure.timeBase.recordStart 同格式）；无法确定时 None."""
-    bed = night_sleep_start(session, device_id, night)
-    return bed.strftime("%Y-%m-%d %H:%M:%S") if bed is not None else None
 
 
 def _low_coverage(*coverages: float | None) -> bool:
@@ -129,26 +126,26 @@ def _low_coverage(*coverages: float | None) -> bool:
 )
 async def get_recovery_status(
     address: str,
-    date: str | None = Query(None, description="查询日期 YYYY-MM-DD，不传默认最新"),
+    date: str | None = Query(
+        None, description="查询夜次日期 YYYY-MM-DD，不传默认最新已结算夜次"
+    ),
     session: Session = Depends(get_session),
 ) -> BoomResponse[RecoveryStatusData]:
     """恢复分数页面基础数据.
 
-    Reads the target day's (default: latest) ``DailySummary`` recovery fields.
-    A missing device / day, or a night the recovery stage has not scored yet,
-    yields ``score=null`` with ``asOf`` / ``stale`` marked per the usual
-    current-card contract — the UI must render "暂不评分", never 0.
+    Resolves one night (``date=``, default: the latest settled night — the
+    night of the most recent settled ``Sleep`` record, so the card shows the
+    same last-completed night at any hour) and describes it with every field:
+    the score decomposition comes from that night's ``DailySummary`` row,
+    ``tsleepH`` / ``sleepStart`` / ``structure`` from the night's main ``Sleep``
+    record and its ``[bed, wake]`` sleep interval — the same period the score
+    is built over.
 
-    ``structure`` carries the night's chart payload (docs/recovery_status_ui.pdf)
-    for the same night as the card: the summary's night when a ``DailySummary``
-    exists, otherwise the latest night with window data — chart availability is
-    independent of scoring, so an unsettled night charts while the score waits.
-
-    ``sleepStart`` answers "when did the night's sleep begin": the bedtime off
-    the night's main ``Sleep`` record (``Sleep.time − sleepOnsetTime``), the same
-    interval the score is built over. It is ``null`` when the night has no
-    settled ``Sleep`` record — distinct from ``structure.timeBase.recordStart``,
-    which is merely when the recording started (often the 08:00 night boundary).
+    A night the recovery stage has not scored yet yields ``score=null`` with
+    ``asOf`` / ``stale`` marked per the usual current-card contract — the UI
+    must render "暂不评分", never 0. A night without a settled record scores
+    nothing and charts nothing; a settled night whose summary row is not
+    written yet still charts (``structure``) while the score waits.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
@@ -159,37 +156,31 @@ async def get_recovery_status(
             ),
         )
 
-    if date:
-        target = datetime.strptime(date, "%Y-%m-%d").date()
-        summary = session.exec(
-            select(DailySummary)
-            .where(DailySummary.device_id == device.id)
-            .where(DailySummary.summary_date == target)
-        ).first()
-    else:
-        summary = session.exec(
-            select(DailySummary)
-            .where(DailySummary.device_id == device.id)
-            .order_by(col(DailySummary.summary_date).desc())
-        ).first()
+    resolved = resolve_target(session, device.id, date)
+    rec, summary, night = resolved.rec, resolved.summary, resolved.night
 
     tneed = (
         float(device.sleep_target_hours)
         if device.sleep_target_hours
         else DEFAULT_SLEEP_TARGET_H
     )
+
+    # Record-anchored fields: all from the night's main Sleep record and its
+    # [bed, wake] interval — the period the score is built over.
+    sleep_start: str | None = None
+    tsleep_h: float | None = None
+    structure = None
+    if rec is not None and night is not None:
+        bounds = record_bounds(rec)
+        if bounds is not None:
+            sleep_start = bounds[0].strftime("%Y-%m-%d %H:%M:%S")
+            tsleep_h = rec.total_sleep_seconds / 3600.0
+            structure = load_night_structure(
+                session, device.id, rec, night, tz=device.tz
+            )
+
     if summary is None:
         as_of, stale = mark_stale(None, device=device)
-        # 未结算的夜（尚无 DailySummary）仍已有窗口数据：图表照常展示。
-        night = latest_window_night(session, device.id)
-        structure = (
-            load_night_structure(session, device.id, night, tz=device.tz)
-            if night is not None
-            else None
-        )
-        sleep_start = (
-            _sleep_start_str(session, device.id, night) if night is not None else None
-        )
         return BoomResponse(
             code=0,
             data=RecoveryStatusData(
@@ -198,14 +189,11 @@ async def get_recovery_status(
                 sleepTargetH=tneed,
                 structure=structure,
                 sleepStart=sleep_start,
+                tsleepH=tsleep_h,
             ),
         )
 
     as_of, stale = mark_stale(summary.summary_date, device=device)
-    structure = load_night_structure(
-        session, device.id, summary.summary_date, tz=device.tz
-    )
-    sleep_start = _sleep_start_str(session, device.id, summary.summary_date)
     return BoomResponse(
         code=0,
         data=RecoveryStatusData(
@@ -220,7 +208,7 @@ async def get_recovery_status(
             kSleep=summary.recovery_k_sleep,
             kDebt=summary.recovery_k_debt,
             sleepDebtH=summary.sleep_debt_h,
-            tsleepH=summary.recovery_tsleep_h,
+            tsleepH=tsleep_h,
             sleepTargetH=tneed,
             timeCoverage=_coverage_pct(summary.recovery_time_coverage),
             freqCoverage=_coverage_pct(summary.recovery_freq_coverage),
@@ -242,31 +230,28 @@ async def get_recovery_status(
 async def get_recovery_structure(
     address: str,
     date: str | None = Query(
-        None, description="查询夜次日期 YYYY-MM-DD，不传默认最近一个有窗口数据的夜次"
+        None, description="查询夜次日期 YYYY-MM-DD，不传默认最新已结算夜次"
     ),
     session: Session = Depends(get_session),
 ) -> BoomResponse[NightStructure]:
     """夜间自主状态图表数据（docs/recovery_status_ui.pdf）.
 
     LF/HF 曲线（原始 + 9 点居中中位数）、合并色带片段与整晚汇总（含
-    ``restorativeSleepMin``），由该夜 ``WindowMetric`` 行在读取时计算
-    （:mod:`newboom.boom.recovery_structure`）。统计口径为整段夜间记录
-    （PDF §04），与评分侧 ``recovery_sleep_duration_min``（睡眠区间口径）
-    有意不同。设备或夜次无窗口数据时 ``data`` 为 null；与评分卡片不同，
-    未结算的夜（尚无 ``DailySummary``）也可以出图。
+    ``restorativeSleepMin``），由该夜主 ``Sleep`` 记录的睡眠区间
+    ``[bed, wake]`` 内与之重叠的 ``WindowMetric`` 行在读取时计算
+    （:mod:`newboom.boom.recovery_structure`），与恢复评分同期同口径。
+    默认目标与 ``recovery_status`` 相同（最新已结算夜次）。设备、夜次无
+    已结算睡眠记录、或区间内无窗口数据时 ``data`` 为 null。
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=None)
 
-    if date:
-        night = datetime.strptime(date, "%Y-%m-%d").date()
-    else:
-        night = latest_window_night(session, device.id)
-    structure = (
-        load_night_structure(session, device.id, night, tz=device.tz)
-        if night is not None
-        else None
+    resolved = resolve_target(session, device.id, date)
+    if resolved.rec is None or resolved.night is None:
+        return BoomResponse(code=0, data=None)
+    structure = load_night_structure(
+        session, device.id, resolved.rec, resolved.night, tz=device.tz
     )
     return BoomResponse(code=0, data=structure)
 

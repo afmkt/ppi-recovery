@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 import numpy as np
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
+from newboom.boom.nights import (
+    night_record,
+    night_records,
+    record_bounds,
+    resolve_target,
+)
 from newboom.boom.schemas import BoomResponse, DatePoint, TimePoint
 from newboom.boom.staleness import locf
-from newboom.config import NIGHT_START_HOUR, STALE_WINDOW_DAYS
+from newboom.config import STALE_WINDOW_DAYS
 from newboom.database import get_session
 from newboom.model import PPI, DailySummary, Device, MinuteMetric, Sleep, WindowMetric
 
@@ -116,62 +122,38 @@ def _night_sleep_records(
     session: Session, device_id: int, start: date, end: date
 ) -> dict[date, Sleep]:
     """One ``Sleep`` record per night keyed to its ``night_date`` in
-    ``[start, end]`` — the night's *main* sleep, i.e. the record with the
-    longest total sleep (light + deep + other).
+    ``[start, end]`` — the night's *main* sleep, i.e. the settled record with
+    the longest total sleep (light + deep + other).
 
-    ``Sleep.night_date`` is a property (``night_key`` of its timestamp), not a
-    column, so the night window ``[start 08:00, end+1 08:00)`` is matched on the
-    ``time`` column and re-keyed in Python. A night can hold several records —
-    e.g. a main overnight plus a daytime nap that ``night_key`` folds into the
-    same date — so the longest-sleep record wins, not the most recent one
-    (a later nap or partial capture would otherwise shadow the real night).
+    Delegates to :func:`newboom.boom.nights.night_records`: nights are matched
+    on the ``Sleep.time`` settle window ``[start 08:00, end+1 08:00)`` and
+    re-keyed in Python. A night can hold several records — e.g. a main overnight
+    plus a daytime nap that ``night_key`` folds into the same date — so the
+    longest-sleep record wins, not the most recent one (a later nap or partial
+    capture would otherwise shadow the real night). Degenerate (``wake <= bed``)
+    or zero-total records — firmware artifacts — are excluded so they can
+    neither shadow a real night nor inflate the trailing windows.
     """
-    start_dt = datetime.combine(start, time(NIGHT_START_HOUR))
-    end_dt = datetime.combine(end, time(NIGHT_START_HOUR)) + timedelta(days=1)
-    rows = session.exec(
-        select(Sleep)
-        .where(Sleep.device_id == device_id)
-        .where(col(Sleep.time) >= start_dt)
-        .where(col(Sleep.time) < end_dt)
-        .order_by(col(Sleep.time).asc())
-    ).all()
-    by_night: dict[date, Sleep] = {}
-    for r in rows:
-        night = r.night_date
-        if start <= night <= end:
-            cur = by_night.get(night)
-            if cur is None or r.total_sleep_seconds > cur.total_sleep_seconds:
-                by_night[night] = r
-    return by_night
+    return night_records(session, device_id, start, end)
 
 
 def _sleep_window(
     session: Session, device_id: int, night: date
 ) -> tuple[datetime, datetime] | None:
-    """``[bedtime, waketime]`` for a night from its ``Sleep`` record.
+    """``[bedtime, waketime]`` for a night from its main ``Sleep`` record.
 
     ``Sleep.time`` is the settlement moment; bedtime = ``time - sleep_onset_time``
     seconds, waketime = ``time - awake_time`` seconds (boom §3.2; the example
     night settles at 07:30 with onset 25200s / awake 1800s -> 00:30 -> 07:00).
     A night can hold several records, so the one with the longest total sleep is
-    used (the main overnight, not a later nap or partial capture).
-    ``None`` when the night has no ``Sleep`` record.
+    used (the main overnight, not a later nap or partial capture); degenerate /
+    zero-total records are excluded (see :mod:`newboom.boom.nights`).
+    ``None`` when the night has no settled ``Sleep`` record.
     """
-    night_start = datetime(night.year, night.month, night.day, NIGHT_START_HOUR)
-    night_end = night_start + timedelta(days=1)
-    rows = session.exec(
-        select(Sleep)
-        .where(Sleep.device_id == device_id)
-        .where(col(Sleep.time) >= night_start)
-        .where(col(Sleep.time) < night_end)
-        .order_by(col(Sleep.time).asc())
-    ).all()
-    if not rows:
+    rec = night_record(session, device_id, night)
+    if rec is None:
         return None
-    rec = max(rows, key=lambda r: r.total_sleep_seconds)
-    bed = rec.time - timedelta(seconds=rec.sleep_onset_time)
-    wake = rec.time - timedelta(seconds=rec.awake_time)
-    return bed, wake
+    return record_bounds(rec)
 
 
 def _sleep_metric_points(
@@ -271,102 +253,92 @@ def _sleep_trend(
 )
 async def get_sleep_status(
     address: str,
-    date: str | None = Query(None, description="查询日期 YYYY-MM-DD，不传默认当天"),
+    date: str | None = Query(
+        None, description="查询夜次日期 YYYY-MM-DD，不传默认最新已结算夜次"
+    ),
     session: Session = Depends(get_session),
 ) -> BoomResponse[SleepStatusData]:
     """3.1 获取睡眠页面基础数据.
 
-    Reads the precomputed ``DailySummary`` for the day (latest when ``date`` is
-    omitted). ``totalSleep`` / ``sleepProgress`` / ``sleepQuality`` are all
-    ``healthStatus.sleep`` (``DailySummary.sleep_quality``; spec 备注).
-    ``sleepDuration`` is the target night's total sleep (``Sleep`` record); when
-    that night has no record yet — e.g. the default latest ``DailySummary`` is
-    an in-progress current day whose night hasn't completed, so the just-finished
-    night is keyed to the previous date — it carries the most recent completed
-    night forward (the same last-known behaviour as the suggested / recovery
-    fields), so the card never blanks out. ``suggestedSleepDuration`` is
-    ``max(8h, avg + std)`` over the trailing 7-day sleep durations; the
-    ``recoverySleep*`` / ``avgRecoverySleep*`` fields come from the day's and
-    7-day-window ``recovery_sleep_percentage`` / ``recovery_sleep_duration_min``.
-    A missing device / day yields a zeroed payload (``BoomResponse`` carries no
-    error field).
+    Resolves one night (``date=``, default: the latest settled night — the
+    night of the most recent settled ``Sleep`` record; the same target
+    resolution ``recovery_status`` uses, via
+    :func:`newboom.boom.nights.resolve_target`) and describes it with every
+    field on that one period:
+
+    * ``sleepDuration`` / ``totalSleep`` / ``sleepProgress`` / ``sleepQuality``
+      come from the night's main ``Sleep`` record — duration = light + deep +
+      other; quality = ``clip(100 × total / 8h)`` (the formula the daily
+      summary stores). Record-anchored: the card is never blank while a night
+      is settled, and never carries an older night forward.
+    * ``recoverySleepPercentage`` / ``recoverySleepDuration`` come from that
+      night's own ``DailySummary`` row (written by the recovery stage for the
+      same night); ``avgRecoverySleep*`` averages those rows over the trailing
+      7 settled nights ``[N-6, N]``.
+    * ``suggestedSleepDuration`` is ``max(8h, avg + std)`` over the trailing
+      7 settled nights' durations — the same night list the averages use.
+
+    A night without a settled record yields empty record fields (no
+    carry-forward); ``BoomResponse`` carries no error field, so a missing
+    device / night is a zeroed payload.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=SleepStatusData())
 
-    if date:
-        target = _parse_date(date)
-        summary = session.exec(
-            select(DailySummary)
-            .where(DailySummary.device_id == device.id)
-            .where(DailySummary.summary_date == target)
-        ).first()
-    else:
-        summary = session.exec(
-            select(DailySummary)
-            .where(DailySummary.device_id == device.id)
-            .order_by(col(DailySummary.summary_date).desc())
-        ).first()
-    if summary is None:
-        return BoomResponse(code=0, data=SleepStatusData())
+    device_id = device.id if device.id is not None else -1
+    resolved = resolve_target(session, device_id, date)
+    rec, summary, night = resolved.rec, resolved.summary, resolved.night
 
-    day = summary.summary_date
-    window_start = day - timedelta(days=6)
-
-    # --- per-night sleep durations (trailing 7-day window) ---
-    recs = _night_sleep_records(
-        session, device.id if device.id is not None else -1, window_start, day
-    )
-    durations = [_sleep_duration_hours(r) for r in recs.values()]
-    target_rec = recs.get(day)
-
-    # The target day is usually the latest ``DailySummary`` — an in-progress
-    # current day whose night hasn't completed, so it has no ``Sleep`` record
-    # (the just-finished night is keyed to the previous date). Carry the most
-    # recent completed night forward, matching the carry-forward used for the
-    # suggested / recovery fields below, instead of leaving the duration blank.
-    if target_rec is None and recs:
-        target_rec = recs[max(recs)]
-
+    # --- record-anchored: duration + quality from the night's own record ---
     sleep_duration = ""
-    if target_rec is not None:
-        sleep_duration = _hours_minutes(_sleep_duration_hours(target_rec) * 60, "分钟")
+    total_sleep = 0
+    if rec is not None:
+        total_sec = rec.total_sleep_seconds
+        sleep_duration = _hours_minutes(total_sec / 60.0, "分钟")
+        total_sleep = int(np.clip(100.0 * total_sec / (8 * 3600), 0, 100))
 
+    # --- trailing 7 settled nights: suggested duration ---
     suggested_duration = ""
-    if durations:
-        avg = float(np.mean(durations))
-        std = float(np.std(durations)) if len(durations) > 1 else 0.0
-        suggested_duration = _duration_hhmm(max(8.0, avg + std))
+    if night is not None:
+        recs = night_records(session, device_id, night - timedelta(days=6), night)
+        durations = [_sleep_duration_hours(r) for r in recs.values()]
+        if durations:
+            avg = float(np.mean(durations))
+            std = float(np.std(durations)) if len(durations) > 1 else 0.0
+            suggested_duration = _duration_hhmm(max(8.0, avg + std))
 
-    # --- recovery sleep: today's value + 7-day averages ---
-    recovery_pct = summary.recovery_sleep_percentage or 0
+    # --- row-anchored recovery fields: the night's own summary row ---
+    recovery_pct = (summary.recovery_sleep_percentage or 0) if summary else 0
     recovery_duration = ""
-    if summary.recovery_sleep_duration_min is not None:
+    if summary is not None and summary.recovery_sleep_duration_min is not None:
         recovery_duration = _hours_minutes(summary.recovery_sleep_duration_min, "分")
 
-    summaries = session.exec(
-        select(DailySummary)
-        .where(DailySummary.device_id == device.id)
-        .where(DailySummary.summary_date >= window_start)
-        .where(DailySummary.summary_date <= day)
-    ).all()
-    pcts = [
-        s.recovery_sleep_percentage
-        for s in summaries
-        if s.recovery_sleep_percentage is not None
-    ]
-    rec_mins = [
-        s.recovery_sleep_duration_min
-        for s in summaries
-        if s.recovery_sleep_duration_min is not None
-    ]
-    avg_recovery_pct = _format_pct(float(np.mean(pcts))) if pcts else ""
-    avg_recovery_dur = (
-        _hours_minutes(float(np.mean(rec_mins)), "分") if rec_mins else ""
-    )
+    avg_recovery_pct = ""
+    avg_recovery_dur = ""
+    if night is not None:
+        window_start = night - timedelta(days=6)
+        summaries = session.exec(
+            select(DailySummary)
+            .where(DailySummary.device_id == device_id)
+            .where(DailySummary.summary_date >= window_start)
+            .where(DailySummary.summary_date <= night)
+        ).all()
+        pcts = [
+            s.recovery_sleep_percentage
+            for s in summaries
+            if s.recovery_sleep_percentage is not None
+        ]
+        rec_mins = [
+            s.recovery_sleep_duration_min
+            for s in summaries
+            if s.recovery_sleep_duration_min is not None
+        ]
+        avg_recovery_pct = _format_pct(float(np.mean(pcts))) if pcts else ""
+        avg_recovery_dur = (
+            _hours_minutes(float(np.mean(rec_mins)), "分") if rec_mins else ""
+        )
 
-    total_sleep = summary.sleep_quality or 0
     return BoomResponse(
         code=0,
         data=SleepStatusData(
