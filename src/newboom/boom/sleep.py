@@ -12,13 +12,14 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
 
 from newboom.boom.nights import (
+    nap_records,
     night_record,
     night_records,
     record_bounds,
     resolve_target,
 )
-from newboom.boom.schemas import BoomResponse, DatePoint, TimePoint
-from newboom.boom.staleness import locf
+from newboom.boom.schemas import BoomResponse, DatePoint, StaleFields, TimePoint
+from newboom.boom.staleness import locf, mark_stale
 from newboom.config import STALE_WINDOW_DAYS
 from newboom.database import get_session
 from newboom.model import PPI, DailySummary, Device, MinuteMetric, Sleep, WindowMetric
@@ -26,7 +27,7 @@ from newboom.model import PPI, DailySummary, Device, MinuteMetric, Sleep, Window
 router = APIRouter(tags=["睡眠"])
 
 
-class SleepStatusData(BaseModel):
+class SleepStatusData(StaleFields):
     totalSleep: int = Field(default=0, description="总睡眠值 0-100")
     sleepProgress: int = Field(default=0, description="睡眠进度百分比 0-100")
     sleepDuration: str = Field(default="", description="睡眠时长，如 8小时10分钟")
@@ -41,6 +42,14 @@ class SleepStatusData(BaseModel):
     )
     avgRecoverySleepDuration: str = Field(
         default="", description="恢复性睡眠平均时长，如 4小时30分"
+    )
+    sleepStatus: str = Field(
+        default="settled",
+        description="夜次状态（cross-day doc §5 区分，不得统一当作没睡）："
+        "settled=已结算主睡眠 | in_progress=夜次未结束/等待结算 | "
+        "all_nighter=通宵未睡（有佩戴数据、无睡眠状态） | "
+        "no_data=无监测数据（未佩戴/未同步/设备断电，暂无法进一步区分） | "
+        "incomplete=有睡眠数据但未结算（睡眠识别失败/待同步）",
     )
 
 
@@ -67,6 +76,17 @@ class SleepModeData(BaseModel):
 
 def _parse_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
+
+
+def _resolve_range(start_date: str | None, end_date: str | None) -> tuple[date, date]:
+    """Optional date-range params → ``(start, end)``: missing end = today,
+    missing start = end − 6 days (the v1.0 default 7-day window), swapped if
+    reversed."""
+    end = _parse_date(end_date) if end_date else datetime.now().date()
+    start = _parse_date(start_date) if start_date else end - timedelta(days=6)
+    if end < start:
+        start, end = end, start
+    return start, end
 
 
 def _sleep_duration_hours(rec: Sleep) -> float:
@@ -173,14 +193,32 @@ def _sleep_metric_points(
     record yields ``[]``; an unknown metric yields ``[]``.
     """
     if metric == "hrv":
-        wrows: Sequence[WindowMetric] = session.exec(
-            select(WindowMetric)
-            .where(WindowMetric.device_id == device_id)
-            .where(WindowMetric.night_date == night)
-            .where(col(WindowMetric.rmssd_ms).isnot(None))
-            .where(col(WindowMetric.is_sleep).is_(True))
-            .order_by(col(WindowMetric.window_start).asc())
-        ).all()
+        # Overlap with the night's [bed, wake] (cross-day doc §5: one complete
+        # sleep record across midnight) — never the night_date bucket, which
+        # the 08:00 fold splits across two dates. Falls back to the bucket for
+        # nights without a settled record.
+        rec = night_record(session, device_id, night)
+        bounds = record_bounds(rec) if rec is not None else None
+        if bounds is not None:
+            bed, wake = bounds
+            wrows: Sequence[WindowMetric] = session.exec(
+                select(WindowMetric)
+                .where(WindowMetric.device_id == device_id)
+                .where(col(WindowMetric.window_start) < wake)
+                .where(col(WindowMetric.window_end) > bed)
+                .where(col(WindowMetric.rmssd_ms).isnot(None))
+                .where(col(WindowMetric.is_sleep).is_(True))
+                .order_by(col(WindowMetric.window_start).asc())
+            ).all()
+        else:
+            wrows = session.exec(
+                select(WindowMetric)
+                .where(WindowMetric.device_id == device_id)
+                .where(WindowMetric.night_date == night)
+                .where(col(WindowMetric.rmssd_ms).isnot(None))
+                .where(col(WindowMetric.is_sleep).is_(True))
+                .order_by(col(WindowMetric.window_start).asc())
+            ).all()
 
         return [
             TimePoint(
@@ -222,6 +260,45 @@ def _sleep_metric_points(
         ]
 
     return []
+
+
+def _night_sleep_status(
+    session: Session, device_id: int, night: date, rec: Sleep | None, now: datetime | None = None
+) -> str:
+    """Classify the target night for ``sleep_status.sleepStatus`` (cross-day doc
+    §5: 「用户通宵未睡、未佩戴设备、设备数据缺失，需要分别区分，不能统一判断用户
+    没有睡觉」).
+
+    * ``settled``     — a main ``Sleep`` record settled for the night.
+    * ``in_progress`` — the night's detection window (``[night−1 12:00,
+      night+1 12:00)``) has not elapsed yet: the user may still be asleep or
+      not yet in bed; nothing to conclude.
+    * ``no_data``     — window elapsed, no PPI at all: device off / not worn /
+      never synced. (Not-worn vs unsynced cannot be split without a device-side
+      wear signal — both are "no monitoring data", never "slept zero".)
+    * ``all_nighter`` — window elapsed, PPI present but no sleep activity state
+      in it: worn, awake through the night.
+    * ``incomplete``  — window elapsed, sleep-state PPI present but no settled
+      record: sleep detection failed or the summary has not synced yet.
+    """
+    if rec is not None:
+        return "settled"
+    now = now or datetime.now()
+    win_start = datetime(night.year, night.month, night.day) - timedelta(hours=12)
+    win_end = win_start + timedelta(days=2)
+    if now < win_end:
+        return "in_progress"
+    activities = session.exec(
+        select(PPI.activity)
+        .where(PPI.device_id == device_id)
+        .where(col(PPI.time) >= win_start)
+        .where(col(PPI.time) < win_end)
+    ).all()
+    if not activities:
+        return "no_data"
+    if any(a.is_sleep for a in activities):
+        return "incomplete"
+    return "all_nighter"
 
 
 def _sleep_trend(
@@ -279,8 +356,15 @@ async def get_sleep_status(
       7 settled nights' durations — the same night list the averages use.
 
     A night without a settled record yields empty record fields (no
-    carry-forward); ``BoomResponse`` carries no error field, so a missing
-    device / night is a zeroed payload.
+    carry-forward) and a ``sleepStatus`` explaining *why* (cross-day doc §5:
+    settled / in_progress / all_nighter / no_data / incomplete — never a
+    blanket "did not sleep"); ``BoomResponse`` carries no error field, so a
+    missing device / night is a zeroed payload.
+
+    ``asOf`` / ``stale`` label the report's night date (cross-day doc §5:
+    「新的睡眠报告生成之前，保留上一次的睡眠报告，并注明日期」— the default
+    target is the latest settled night, so the previous report stays visible
+    with its date until a new one settles).
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
@@ -339,6 +423,9 @@ async def get_sleep_status(
             _hours_minutes(float(np.mean(rec_mins)), "分") if rec_mins else ""
         )
 
+    as_of, stale = (
+        mark_stale(night, device=device) if night is not None else (None, True)
+    )
     return BoomResponse(
         code=0,
         data=SleepStatusData(
@@ -351,6 +438,11 @@ async def get_sleep_status(
             recoverySleepDuration=recovery_duration,
             avgRecoverySleepPercentage=avg_recovery_pct,
             avgRecoverySleepDuration=avg_recovery_dur,
+            sleepStatus=_night_sleep_status(session, device_id, night, rec)
+            if night is not None
+            else "no_data",
+            asOf=as_of,
+            stale=stale,
         ),
     )
 
@@ -387,25 +479,22 @@ async def get_sleep_metric(
 )
 async def get_sleep_trend(
     address: str,
-    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
-    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    startDate: str | None = Query(None, description="开始日期 YYYY-MM-DD，默认结束日期前7天"),
+    endDate: str | None = Query(None, description="结束日期 YYYY-MM-DD，默认今天"),
     session: Session = Depends(get_session),
 ) -> BoomResponse[list[DatePoint]]:
     """3.3 获取睡眠时长趋势数据（value 为小时数）.
 
-    Per-day total sleep in hours over ``[startDate, endDate]``; a night with no
-    ``Sleep`` record is carried from the last real value across a gap <=
-    ``STALE_WINDOW_DAYS`` (marked ``carried``), else omitted. A missing device
-    yields ``[]``.
+    Per-day total sleep in hours over ``[startDate, endDate]`` (default: the 7
+    days up to today); a night with no ``Sleep`` record is carried from the
+    last real value across a gap <= ``STALE_WINDOW_DAYS`` (marked ``carried``),
+    else omitted. A missing device yields ``[]``.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=[])
 
-    start = _parse_date(startDate)
-    end = _parse_date(endDate)
-    if end < start:
-        start, end = end, start
+    start, end = _resolve_range(startDate, endDate)
     return BoomResponse(
         code=0,
         data=_sleep_trend(
@@ -417,8 +506,8 @@ async def get_sleep_trend(
 @router.get("/devices/{address}/sleep_mode", response_model=BoomResponse[SleepModeData])
 async def get_sleep_mode(
     address: str,
-    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
-    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    startDate: str | None = Query(None, description="开始日期 YYYY-MM-DD，默认结束日期前7天"),
+    endDate: str | None = Query(None, description="结束日期 YYYY-MM-DD，默认今天"),
     session: Session = Depends(get_session),
 ) -> BoomResponse[SleepModeData]:
     """3.4 获取睡眠模式数据.
@@ -433,10 +522,7 @@ async def get_sleep_mode(
     if device is None:
         return BoomResponse(code=0, data=SleepModeData())
 
-    start = _parse_date(startDate)
-    end = _parse_date(endDate)
-    if end < start:
-        start, end = end, start
+    start, end = _resolve_range(startDate, endDate)
 
     recs = _night_sleep_records(
         session, device.id if device.id is not None else -1, start, end
@@ -466,4 +552,52 @@ async def get_sleep_mode(
             avgBedtime=_circular_mean_hhmm(bed_hours),
             avgWakeTime=_circular_mean_hhmm(wake_hours),
         ),
+    )
+
+
+class NapRecord(BaseModel):
+    """One separately-recorded nap / 补觉 (cross-day doc §5: 「午睡、补觉单独
+    记录」) — a settled ``Sleep`` record below ``MAIN_SLEEP_MIN_SECONDS``. It
+    never keys a night and never resets the load day; its load still flows
+    through the per-minute curve into energy/recovery like any activity."""
+
+    date: str = Field(..., description="醒来日期 YYYY-MM-DD（归属日）")
+    bedtime: str = Field(..., description="入睡时刻 HH:mm")
+    waketime: str = Field(..., description="醒来时刻 HH:mm")
+    durationMin: int = Field(..., description="睡眠时长（分钟）")
+    type: str = Field(default="nap", description="记录类型，恒为 nap")
+
+
+@router.get("/devices/{address}/sleep_naps", response_model=BoomResponse[list[NapRecord]])
+async def get_sleep_naps(
+    address: str,
+    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    session: Session = Depends(get_session),
+) -> BoomResponse[list[NapRecord]]:
+    """3.5 获取午睡/补觉记录（cross-day doc §5 新增）.
+
+    Settled sub-threshold ``Sleep`` records whose wake falls in
+    ``[startDate, endDate]``, chronological. A missing device yields ``[]``.
+    """
+    device = session.exec(select(Device).where(Device.mac == address)).first()
+    if device is None:
+        return BoomResponse(code=0, data=[])
+
+    start = _parse_date(startDate)
+    end = _parse_date(endDate)
+    if end < start:
+        start, end = end, start
+    recs = nap_records(session, device.id if device.id is not None else -1, start, end)
+    return BoomResponse(
+        code=0,
+        data=[
+            NapRecord(
+                date=r.night_date.isoformat(),
+                bedtime=(r.time - timedelta(seconds=r.sleep_onset_time)).strftime("%H:%M"),
+                waketime=(r.time - timedelta(seconds=r.awake_time)).strftime("%H:%M"),
+                durationMin=round(r.total_sleep_seconds / 60.0),
+            )
+            for r in recs
+        ],
     )

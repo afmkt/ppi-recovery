@@ -8,8 +8,10 @@ from fastapi import APIRouter, Depends, Query
 from sqlmodel import Session, col, select
 
 from newboom.boom import energy, load, sleep, status
+from newboom.boom.nights import latest_settled_record, night_record
 from newboom.boom.schemas import BoomResponse, TimePoint
 from newboom.database import get_session
+from newboom.dayboundary import resolve_request_day
 from newboom.model import Device, HourlyStatus
 
 router = APIRouter(tags=["日历"])
@@ -101,15 +103,40 @@ async def get_calendar_tables(
     ``tab`` (see :func:`_calendar_points`); each tab reuses its source page's
     series so the calendar stays consistent with that page. A missing device
     yields ``[]``.
+
+    Day resolution (cross-day doc §1/§7 — home and detail must agree after
+    midnight): the load-day tabs (``energy`` / ``load`` / ``status``) serve the
+    **current load day** when the requested date is the calendar today inside
+    the pre-wake window (00:00 → wake/fallback), so the curves never flip to an
+    empty calendar-today bucket at midnight. The ``sleep`` tab falls back to
+    the latest settled night under the same condition (the night report is
+    settled-night anchored). ``review`` is a clock-hour view of ``HourlyStatus``
+    and stays on the literal calendar day.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=[])
 
-    day = _parse_date(date)
+    device_id = device.id if device.id is not None else -1
+    if tab == "sleep":
+        night = _parse_date(date)
+        if (
+            night == datetime.now().date()
+            and night_record(session, device_id, night) is None
+        ):
+            rec = latest_settled_record(session, device_id)
+            if rec is not None:
+                night = rec.night_date
+        return BoomResponse(
+            code=0,
+            data=sleep._sleep_metric_points(session, device_id, night, "heartRate"),
+        )
+    if tab == "review":
+        return BoomResponse(
+            code=0, data=_review_points(session, device_id, _parse_date(date))
+        )
+    day = resolve_request_day(session, device, date)
     return BoomResponse(
         code=0,
-        data=_calendar_points(
-            session, device.id if device.id is not None else -1, day, tab
-        ),
+        data=_calendar_points(session, device_id, day, tab),
     )

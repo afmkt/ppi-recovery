@@ -98,23 +98,23 @@ def _atlctl_points(
 @router.get("/devices/{address}/atlctl", response_model=BoomResponse[list[AtlCtlPoint]])
 async def get_atlctl(
     address: str,
-    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
-    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    startDate: str | None = Query(None, description="开始日期 YYYY-MM-DD，默认结束日期前7天"),
+    endDate: str | None = Query(None, description="结束日期 YYYY-MM-DD，默认今天"),
     session: Session = Depends(get_session),
 ) -> BoomResponse[list[AtlCtlPoint]]:
     """6.2 获取 ATL/CTL 趋势数据.
 
-    Per-day ``atl`` / ``ctl`` over ``[startDate, endDate]``; a day without a
-    finalized value is carried from the last real pair across a gap <=
-    ``STALE_WINDOW_DAYS`` (marked ``carried``), else omitted. A missing device
-    yields ``[]``.
+    Per-day ``atl`` / ``ctl`` over ``[startDate, endDate]`` (default: the 7
+    days up to today); a day without a finalized value is carried from the last
+    real pair across a gap <= ``STALE_WINDOW_DAYS`` (marked ``carried``), else
+    omitted. A missing device yields ``[]``.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=[])
 
-    start = _parse_date(startDate)
-    end = _parse_date(endDate)
+    end = _parse_date(endDate) if endDate else datetime.now().date()
+    start = _parse_date(startDate) if startDate else end - timedelta(days=6)
     if end < start:
         start, end = end, start
     return BoomResponse(

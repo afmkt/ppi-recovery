@@ -121,8 +121,8 @@ def test_daily_summary_loads_sleep_rest_hr():
                 device_id=device_id,
                 timezone="08:00",
                 time=datetime(2026, 10, 27, 23, 0),
-                sleep_onset_time=0,
-                awake_time=0,
+                sleep_onset_time=3600,  # bed 22:00 — a real interval (bed < wake);
+                awake_time=0,  # wake = settle = 23:00 → night_date = 2026-10-27
                 light_sleep_period=6 * 3600,
                 deep_sleep_period=1 * 3600,
                 other_sleep_period=0,

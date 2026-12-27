@@ -118,10 +118,12 @@ def test_sleep_window_uses_longest_sleep_record():
 # whole card then describes that one night: duration/quality from its record,
 # recovery fields from its own summary row. There is no carry-forward: a night
 # without a record shows empty record fields, never an older night's numbers.
+# Night attribution is the final wake-up date (cross-day doc §5): this record
+# settles Nov 24 06:00 and wakes Nov 24 05:00 → night 11-24.
 CARRIED = {
-    "time": datetime(2026, 11, 24, 6, 0),  # just-finished night -> night_key 11-23
-    "sleep_onset_time": 25200,  # bed 05:00
-    "awake_time": 3600,  # wake 05:00
+    "time": datetime(2026, 11, 24, 6, 0),  # settle 06:00
+    "sleep_onset_time": 25200,  # bed Nov 23 23:00
+    "awake_time": 3600,  # wake Nov 24 05:00 -> night 11-24 (wake date)
     "light_sleep_period": 4 * 3600,
     "deep_sleep_period": 4 * 3600,
     "other_sleep_period": 0,  # total 8h0m
@@ -130,25 +132,25 @@ CARRIED = {
 
 def test_sleep_status_defaults_to_latest_settled_night():
     did = _seed_device("SL:00:00:00:00:04")
-    # Only a just-finished night (keyed to 11-23); nothing for the 11-24 night.
+    # Only the just-finished night (wake Nov 24 05:00 → night 11-24); nothing newer.
     _seed_sleep(did, **CARRIED)
-    # The latest summary row is the in-progress 11-24 day — it must not hijack
-    # the default target.
-    _seed_summary(did, date(2026, 11, 24))
+    # An older summary row (the 11-23 night) must not be borrowed into the card.
+    _seed_summary(did, date(2026, 11, 23))
     r = client.get("/devices/SL:00:00:00:00:04/sleep_status")
     assert r.status_code == 200
     data = r.json()["data"]
-    # The whole card describes night 11-23: duration and quality come from its
+    # The whole card describes night 11-24: duration and quality come from its
     # own record (8h -> quality 100).
     assert data["sleepDuration"] == "8小时0分钟"
     assert data["sleepQuality"] == 100
     # ...and the recovery fields come from *that* night's row — empty until the
-    # recovery stage writes it (no fields borrowed from the 11-24 row).
+    # recovery stage writes it (no fields borrowed from the 11-23 row).
     assert data["recoverySleepDuration"] == ""
     assert data["recoverySleepPercentage"] == 0
+    assert data["sleepStatus"] == "settled"
 
     # Once the night's own row exists, the recovery fields populate.
-    _seed_summary(did, date(2026, 11, 23))
+    _seed_summary(did, date(2026, 11, 24))
     r = client.get("/devices/SL:00:00:00:00:04/sleep_status")
     data = r.json()["data"]
     assert data["sleepDuration"] == "8小时0分钟"
@@ -161,10 +163,10 @@ def test_sleep_status_explicit_night_without_record_is_empty_not_carried():
     # empty (no carry-forward from older nights); the row fields still come
     # from the queried night's own row.
     did = _seed_device("SL:00:00:00:00:05")
-    _seed_sleep(did, **CARRIED)  # keyed to 11-23
-    _seed_summary(did, date(2026, 11, 24))
+    _seed_sleep(did, **CARRIED)  # keyed to 11-24 (wake date)
+    _seed_summary(did, date(2026, 11, 25))
     r = client.get(
-        "/devices/SL:00:00:00:00:05/sleep_status", params={"date": "2026-11-24"}
+        "/devices/SL:00:00:00:00:05/sleep_status", params={"date": "2026-11-25"}
     )
     data = r.json()["data"]
     assert data["sleepDuration"] == ""

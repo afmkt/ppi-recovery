@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlmodel import Session, col, select
@@ -10,6 +12,7 @@ from newboom.boom.load import day_total_load
 from newboom.boom.schemas import BoomResponse, StaleFields
 from newboom.boom.staleness import current_resting_hr, mark_stale
 from newboom.database import get_session
+from newboom.dayboundary import resolve_load_day
 from newboom.model import DailySummary, Device, MinuteMetric
 
 router = APIRouter(tags=["首页"])
@@ -49,10 +52,23 @@ class GoData(StaleFields):
 
 
 def _latest_summary(session: Session, device_id: int) -> DailySummary | None:
-    """The device's most recent ``DailySummary``; ``None`` when the device has
-    no daily summary yet. §1.1 has no ``date`` parameter, so the home page
-    tracks the latest day — the same rule the per-page status/sleep/energy/load
-    endpoints apply when their optional ``date`` is omitted."""
+    """The device's **current load day** summary (cross-day doc §1/§7): the day
+    whose wake-anchored boundary contains *now* — at 00:30, while the user is
+    still in the previous night's cycle, that is yesterday, so the home card
+    keeps showing the day that is still accumulating instead of flipping to an
+    empty calendar-today bucket (the home/detail inconsistency the doc fixes).
+    Falls back to the most recent summary row when the current load day has no
+    row yet (stale devices, first minutes of a new day), so ``asOf``/``stale``
+    keep marking the value's real age. §1.1 has no ``date`` parameter."""
+    device = session.exec(select(Device).where(Device.id == device_id)).first()
+    current = resolve_load_day(session, device, datetime.now())
+    summary = session.exec(
+        select(DailySummary)
+        .where(DailySummary.device_id == device_id)
+        .where(DailySummary.summary_date == current.day)
+    ).first()
+    if summary is not None:
+        return summary
     return session.exec(
         select(DailySummary)
         .where(DailySummary.device_id == device_id)
@@ -94,10 +110,11 @@ async def get_home(
 ) -> BoomResponse[GoData]:
     """1.1 获取首页训练状态.
 
-    Assembles the home dashboard from the device's most recent ``DailySummary``
-    (the page has no date parameter, so it tracks the latest day — the same rule
-    the per-page status/sleep/energy/load endpoints apply when ``date`` is
-    omitted):
+    Assembles the home dashboard from the device's **current load day** summary
+    (cross-day doc §1/§7: the wake-anchored day containing *now* — at 00:30 the
+    previous, still-accumulating day — so home and the detail pages never drift
+    apart after midnight; falls back to the latest row when the current day has
+    none, with ``asOf``/``stale`` marking the real age):
 
     * ``healthStatus.status`` — the overall status: ``status_current`` (the
       latest hourly-adjusted value), else the frozen ``status_score`` — the same

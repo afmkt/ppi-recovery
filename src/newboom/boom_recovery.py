@@ -47,7 +47,6 @@ from sqlmodel import Session, col, select
 
 from newboom.config import (
     DEFAULT_SLEEP_TARGET_H,
-    NIGHT_START_HOUR,
     RECOVERY_BASE_PHYS_WEIGHT,
     RECOVERY_BASE_PROCESS_WEIGHT,
     RECOVERY_BASELINE_DAYS,
@@ -78,6 +77,7 @@ from newboom.config import (
     RECOVERY_TRIAL_NIGHTS,
 )
 from newboom.database import engine
+from newboom.dayboundary import main_record_for_day
 from newboom.model import (
     PPI,
     ActivityState,
@@ -266,20 +266,12 @@ def _central_overlap_s(w: WindowMetric, bed: datetime, wake: datetime) -> float:
 
 
 def _main_sleep_record(session: Session, device_id: int, night: date) -> Sleep | None:
-    """The night's main ``Sleep`` record — the longest-sleep one (a daytime nap
-    folded into the same night must not shadow the overnight). ``None`` when
+    """The night's main ``Sleep`` record attributed to *night* — the newest
+    settled **main** record whose wake falls on that date (cross-day doc §5
+    attribution; naps and sub-threshold records never qualify). ``None`` when
     the night has not settled: §10 forbids scoring without a determinable sleep
     start/end."""
-    night_start = datetime(night.year, night.month, night.day, NIGHT_START_HOUR)
-    rows = session.exec(
-        select(Sleep)
-        .where(Sleep.device_id == device_id)
-        .where(col(Sleep.time) >= night_start)
-        .where(col(Sleep.time) < night_start + timedelta(days=1))
-    ).all()
-    if not rows:
-        return None
-    return max(rows, key=lambda r: r.total_sleep_seconds)
+    return main_record_for_day(session, device_id, night)
 
 
 def _sleep_interval(rec: Sleep) -> tuple[datetime, datetime]:

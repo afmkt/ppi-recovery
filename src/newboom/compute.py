@@ -14,6 +14,8 @@ from newboom.boom_compute import (
     process_daily_summary_pipeline,
     process_hourly_status,
     process_minute_metric,
+    process_rekey,
+    process_sport_sessions,
 )
 from newboom.boom_recovery import process_recovery_scores
 from newboom.config import (
@@ -987,6 +989,13 @@ def _process_one_device(device: Device, run_diagnostics: bool) -> None:
     seg_count = process_rmssd_segments(device.id)
     if seg_count > 0:
         print(f"Generated {seg_count} RMSSD macro-segments for device {device.id}")
+    # Load-day re-key (cross-day doc §3): when a night's real wake settled since
+    # the last pass (or a wake was confirmed / a sleep record changed), rebuild
+    # the minutes keyed under the provisional boundary BEFORE new minutes are
+    # processed, so incremental work and the rebuild never disagree on keying.
+    rekey_count = process_rekey(device.id)
+    if rekey_count > 0:
+        print(f"Re-keyed load-day minutes for {rekey_count} day(s) of device {device.id}")
     min_count = process_minute_metric(device.id)
     if min_count > 0:
         print(
@@ -1003,6 +1012,11 @@ def _process_one_device(device: Device, run_diagnostics: bool) -> None:
     hourly_count = process_hourly_status(device.id)
     if hourly_count > 0:
         print(f"Updated hourly dynamic status for device {device.id}")
+    # Exercise sessions (cross-day doc §6): complete cross-midnight records from
+    # the per-minute load curve.
+    session_count = process_sport_sessions(device.id)
+    if session_count > 0:
+        print(f"Detected/updated {session_count} sport session(s) for device {device.id}")
     # Q1–Q6 reporting read-models — diagnostic, best-effort: a failure here must
     # never abort the pipeline (they are reports, not processing). Throttled by
     # the worker via run_diagnostics so a fully-idle cycle skips the always-on

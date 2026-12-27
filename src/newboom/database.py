@@ -279,10 +279,18 @@ _NEW_COLUMNS: dict[str, dict[str, str]] = {
         "is_female": "BOOLEAN DEFAULT 0",
         "age": "INTEGER",
         "sleep_target_hours": "FLOAT",
+        # Cross-day doc §3: night-shift users' user-set backup load-day boundary
+        # hour; NULL falls back to config.NIGHT_START_HOUR (08:00).
+        "fallback_wake_hour": "INTEGER",
     },
     "minutemetric": {
         "load_delta": "FLOAT DEFAULT 0",
         "tss_delta": "FLOAT DEFAULT 0",
+        # Cross-day doc §4: continuous energy-pressure state P(t) behind
+        # total_energy — one trajectory across day boundaries, never reset.
+        # NULL on rows written before the column existed (the minute stage
+        # re-seeds P from the newest non-NULL row).
+        "energy_pressure": "FLOAT",
     },
     "dailysummary": {
         "total_load": "FLOAT",

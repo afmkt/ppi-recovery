@@ -30,6 +30,8 @@ from newboom.model import (  # noqa: E402
     Reconciliation,
     RmssdSegment,
     Sleep,
+    SportSession,
+    WakeConfirmation,
     WindowMetric,
 )
 
@@ -66,6 +68,8 @@ _TABLES = [
     LayerFreshness,
     DataGap,
     Reconciliation,
+    WakeConfirmation,
+    SportSession,
 ]
 
 

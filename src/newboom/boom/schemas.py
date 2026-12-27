@@ -68,6 +68,10 @@ class DatePoint(BaseModel):
     :mod:`newboom.boom.staleness`). A gap larger than the window is omitted
     rather than fabricated, so a ``carried`` point is always a real, marked
     backfill — never a silent zero.
+
+    ``ts`` marks an *intraday* point of a rolling-window query (cross-day doc
+    §4: trends default to the last 24 h from now): ``YYYY-MM-DDTHH:00`` hourly
+    bucket. ``None`` on daily points — the historical date-range mode.
     """
 
     date: str = Field(..., description="日期 YYYY-MM-DD")
@@ -76,6 +80,10 @@ class DatePoint(BaseModel):
         default=False,
         description="True when this day has no real value and is a LOCF backfill "
         "of the last real value within the staleness window",
+    )
+    ts: str | None = Field(
+        default=None,
+        description="小时级时间点 YYYY-MM-DDTHH:00（滚动24h窗口模式的盘中点；日线点为 null）",
     )
 
 

@@ -1,18 +1,20 @@
-"""Regression: morning start energy E_d recovers off the last valid day-end
-F_d (spec §8), not a full-tank FIRST_ENERGY.
+"""Energy store: continuous trajectory (cross-day doc §4) + legacy E_d helper.
 
-Before the fix, the per-minute energy path fell back to ``FIRST_ENERGY`` (1.0)
-for the first minutes of a night whose ``DailySummary`` was not yet written, so
-the Load & Energy chart showed a false 0→100 spike at every night boundary
-(``total_energy`` jumped from the prior night's floored 0 to a full-tank 100,
-then settled to the true recovered value minutes later). ``recover_start_energy``
-is now the single source of E_d, called both by the summary stage (stored on
-``energy_start_e``) and on the fly by the minute path, single-step off the most
-recent valid ``F_d`` within ``STALE_WINDOW_DAYS``.
+Cross-day doc §4 supersedes spec §8's day-indexed energy: 「储能值…全天连续计算,
+不受凌晨0点、早上8点、入睡时间、起床时间的影响，不进行人为清零或重置」. The
+per-minute path now keeps ONE pressure trajectory ``P(t) = P·exp(−Δt/τ) +
+load_delta`` (τ = ``TAU_BASE``), seeded from the last stored minute — never
+rebased at a day boundary. ``F = FIRST_ENERGY − 0.5·T_d·sigmoid(P)``.
+
+The tests below cover: no full-tank spike across midnight (the old E_d rebase
+regression, now guarded in the continuous direction), gradual recovery, post-
+midnight minutes staying in the same load day (§1), first enablement at E_1,
+and the retained legacy :func:`recover_start_energy` helper (§8 F_d-rolling
+semantics, used by migration tooling).
 """
 
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 from sqlmodel import Session, select
@@ -101,19 +103,65 @@ def test_incomplete_day_is_skipped_to_last_valid_f_d():
 # --- on-the-fly minute path -------------------------------------------------
 
 
-def test_minute_metric_recovers_on_the_fly_for_summaryless_night():
-    # The exact bug: a night with PPI but no DailySummary yet. The first minutes
-    # must read the recovered E_d off the prior F_d -- NOT a full-tank 100.
+# --- continuous minute path (cross-day doc §4) ------------------------------
+
+
+def test_minute_metric_energy_is_continuous_across_midnight():
+    """Cross-day doc §4: 「储能值…全天连续计算…不进行人为清零或重置」.
+
+    The old spec-§8 model rebased energy onto a nightly recovered E_d, which
+    jumped the curve at every day boundary (the 0→100 spike this file once
+    guarded, in the other direction). The continuous model keeps ONE pressure
+    trajectory P(t) — decayed by time, loaded by exercise, seeded from the last
+    stored minute — so after a heavy day the first resting minutes of the next
+    night still carry the pressure (no full-tank spike), energy climbs back
+    smoothly as P decays, and minutes after local midnight keep accumulating in
+    the same load day (§1: midnight only rolls the calendar label).
+    """
     with Session(engine) as s:
         did = _make_device(s, "ER:00:00:00:00:06")
-        _seed_summary(s, did, date(2026, 11, 13), f_d=0.2)  # prior valid F_d
-        # NO summary for 2026-11-14. Resting PPI at the start of the night:
-        # hr=50 < DEFAULT_HR_REST=60 -> zero load -> total_energy = round(100*E_d).
-        for m in range(6):
+        # Day 1, 22:00–23:59: two hours of sustained load in the S1 zone
+        # (hr=115, just under the 45%-HRR exercise threshold of ~118.5bpm →
+        # ~1.44 load/min), one PPI per minute so each lands in its own bucket.
+        # The run ends at 23:59 so the resting minutes below cross midnight
+        # with only a one-minute gap — the trajectory stays continuous.
+        base = datetime(2026, 11, 13, 22, 0)
+        for m in range(120):
             s.add(
                 PPI(
                     device_id=did,
-                    time=datetime(2026, 11, 14, 8, m, 0),
+                    time=base + timedelta(minutes=m),
+                    hr=115,
+                    spo2=950,
+                    ppi=700,
+                    activity=ActivityState.HIGH_ACTIVITY,
+                )
+            )
+        s.commit()
+
+    process_minute_metric(did)
+
+    with Session(engine) as s:
+        day1_last = s.exec(
+            select(MinuteMetric)
+            .where(MinuteMetric.device_id == did)
+            .order_by(MinuteMetric.timestamp.desc())
+            .limit(1)
+        ).first()
+        assert day1_last is not None
+        heavy_energy = day1_last.total_energy
+        assert heavy_energy < 90, "a heavy hour must drain the energy store"
+        assert day1_last.energy_pressure is not None and day1_last.energy_pressure > 0
+
+        # After local midnight (no settled sleep → the fallback boundary keeps
+        # these minutes in the SAME load day, §1): resting minutes, hr=50 < the
+        # 60bpm rest default → zero load, pure decay.
+        night_base = datetime(2026, 11, 14, 0, 0)
+        for m in range(10):
+            s.add(
+                PPI(
+                    device_id=did,
+                    time=night_base + timedelta(minutes=m),
                     hr=50,
                     spo2=950,
                     ppi=700,
@@ -121,25 +169,30 @@ def test_minute_metric_recovers_on_the_fly_for_summaryless_night():
                 )
             )
         s.commit()
-        expected_e = recover_start_energy(s, did, date(2026, 11, 14))
-
-    assert expected_e < FIRST_ENERGY  # sanity: a real recovery, not a full tank
 
     process_minute_metric(did)
 
     with Session(engine) as s:
-        first = s.exec(
+        night_rows = s.exec(
             select(MinuteMetric)
             .where(MinuteMetric.device_id == did)
-            .where(MinuteMetric.night_date == date(2026, 11, 14))
+            .where(MinuteMetric.timestamp >= datetime(2026, 11, 14))
             .order_by(MinuteMetric.timestamp.asc())
-            .limit(1)
-        ).first()
-        assert first is not None, "night must produce minute metrics"
-        # The regression: it must NOT be a full tank.
-        assert first.total_energy != 100
-        # And it must equal the recovered value the helper produces.
-        assert first.total_energy == round(100 * expected_e)
+        ).all()
+        assert len(night_rows) == 10
+        first, last = night_rows[0], night_rows[-1]
+        # §1: post-midnight minutes stay in the same load day (no calendar flip).
+        assert {m.night_date for m in night_rows} == {date(2026, 11, 13)}
+        # No full-tank rebase at the boundary: the first resting minute still
+        # carries the heavy day's pressure.
+        assert first.total_energy < 90
+        assert first.total_energy <= heavy_energy + 2, "no upward spike at midnight"
+        # Continuous recovery: energy climbs as the pressure decays, minute by
+        # minute — never a jump, never a reset.
+        assert last.total_energy > first.total_energy
+        assert last.energy_pressure < first.energy_pressure
+        for a, b in zip(night_rows, night_rows[1:]):
+            assert b.total_energy - a.total_energy <= 2, "recovery must be gradual"
 
 
 def test_minute_metric_first_night_defaults_to_first_energy():

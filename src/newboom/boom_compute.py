@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 import numpy as np
+from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from newboom.config import (
@@ -20,11 +21,14 @@ from newboom.config import (
     FIRST_ENERGY,
     HR_MAX_FROM_AGE,
     LOAD_THRESHOLD_FRAC,
-    NIGHT_START_HOUR,
     NON_SPORT_STRATEGY,
+    REKEY_LOOKBACK_DAYS,
     S1_COEF,
     SIGMOID_M,
     SIGMOID_S,
+    SPORT_SESSION_GAP_MIN,
+    SPORT_SESSION_MIN_MIN,
+    SPORT_SESSION_WINDOW_DAYS,
     STALE_WINDOW_DAYS,
     STATUS_BASE,
     STATUS_LOAD_DEFAULT,
@@ -39,9 +43,18 @@ from newboom.config import (
     TSS_MALE_COEF,
     TSS_MALE_EXP,
     ZONE_FRACTIONS,
-    night_key,
 )
 from newboom.database import engine
+from newboom.dayboundary import (
+    boundaries_over,
+    day_at,
+    day_start,
+    main_record_for_day,
+    pending_rekey_wakes,
+    resolve_boundary,
+    resolve_load_day,
+    set_rekey_watermark,
+)
 from newboom.model import (
     PPI,
     ActivityState,
@@ -51,6 +64,7 @@ from newboom.model import (
     MinuteMetric,
     Progress,
     Sleep,
+    SportSession,
     Task,
     WindowMetric,
     WindowState,
@@ -70,9 +84,31 @@ def _today_local(device: Device | None) -> date:
     """Local 'today' — the server's wall-clock date.
 
     The system is pure local (single zone), so the device's ``tz`` is
-    informational and not applied here.
+    informational and not applied here. Kept for the staleness clock and the
+    calendar-day diagnostics; the *pipeline's* day axis is the load day from
+    :func:`newboom.dayboundary.resolve_load_day` (wake-anchored, cross-day doc
+    §2), not this calendar date.
     """
     return datetime.now().date()
+
+
+def _load_today(session: Session, device: Device | None) -> date:
+    """The device's current **load day** (cross-day doc §1/§2): the day whose
+    boundary (wake, or the 08:00-style fallback) contains *now*. At 00:30, while
+    the user is still in the previous night's cycle, this is yesterday — the
+    calendar label rolled over, the data day did not."""
+    return resolve_load_day(session, device, datetime.now()).day
+
+
+def _day_range(session: Session, device: Device | None, day: date) -> tuple[datetime, datetime]:
+    """``[start, end)`` of load day *day* for PPI queries: from the day's
+    boundary (wake / fallback) to the next day's boundary (cross-day doc §1/§2:
+    the day runs wake-to-wake, midnight included)."""
+    start = day_start(session, device, day)
+    end = day_start(session, device, day + timedelta(days=1))
+    if end <= start:  # degenerate guard (pathological double-main-sleep day)
+        end = start + timedelta(days=1)
+    return start, end
 
 
 def _hr_params(
@@ -89,21 +125,24 @@ def _hr_params(
 
 
 def _update_hr_max(
-    session: Session, device_id: int, target_date: date, hr_max: float
+    session: Session,
+    device_id: int,
+    day_start_dt: datetime,
+    day_end_dt: datetime,
+    hr_max: float,
 ) -> float:
     """Spec §7: raise HR_max when a sustained (≥5 s) HR exceeds the stored value.
 
-    Scans the day's PPI for runs of ≥5 consecutive samples above the current
-    HR_max and returns the peak HR in such a sustained run, else unchanged. The
-    raised value is stored on the daily summary and chains to later days.
+    Scans the day's PPI (the load-day range, cross-day doc §2) for runs of ≥5
+    consecutive samples above the current HR_max and returns the peak HR in such
+    a sustained run, else unchanged. The raised value is stored on the daily
+    summary and chains to later days.
     """
-    day_start = datetime.combine(target_date, datetime.min.time())
-    day_end = day_start + timedelta(days=1)
     ppis = session.exec(
         select(PPI)
         .where(PPI.device_id == device_id)
-        .where(col(PPI.time) >= day_start)
-        .where(col(PPI.time) < day_end)
+        .where(col(PPI.time) >= day_start_dt)
+        .where(col(PPI.time) < day_end_dt)
         .order_by(col(PPI.time).asc())
     ).all()
     if not ppis:
@@ -159,10 +198,15 @@ def _extract_sleep_metrics(
         bed_dt = sleep_record.time - timedelta(seconds=sleep_record.sleep_onset_time)
         bed_time_h = bed_dt.hour + bed_dt.minute / 60.0
     else:
-        sleep_duration_h = 7.0
-        deep_sleep_min = 90.0
-        sleep_quality = 75
-        bed_time_h = 23.0
+        # Cross-day doc §5: 「没有实际监测数据时，不生成睡眠评分和睡眠阶段数据」—
+        # no settled Sleep record means NO sleep metrics. The old code fabricated
+        # 7h / quality 75 / 23:00 bedtime here, which leaked a fake sleep score
+        # into ``/go`` (healthStatus.sleep=75) on every night the user did not
+        # sleep (or the device did not report). None flows through as "unscored".
+        sleep_duration_h = None
+        deep_sleep_min = None
+        sleep_quality = None
+        bed_time_h = None
 
     return {
         "hrv_night_val": hrv_night_val,
@@ -258,16 +302,17 @@ def _morning_hrv(
 
 
 def _morning_hr_series(
-    session: Session, device_id: int, target_date: date
+    session: Session,
+    device_id: int,
+    day_start_dt: datetime,
+    day_end_dt: datetime,
 ) -> list[tuple[datetime, float]]:
-    """Per-pulse (time, hr) for the day, for the post-wake HR-rise rule."""
-    day_start = datetime.combine(target_date, datetime.min.time())
-    day_end = day_start + timedelta(days=1)
+    """Per-pulse (time, hr) for the load day, for the post-wake HR-rise rule."""
     ppis = session.exec(
         select(PPI)
         .where(PPI.device_id == device_id)
-        .where(col(PPI.time) >= day_start)
-        .where(col(PPI.time) < day_end)
+        .where(col(PPI.time) >= day_start_dt)
+        .where(col(PPI.time) < day_end_dt)
         .order_by(col(PPI.time).asc())
     ).all()
     return [(p.time, float(p.hr)) for p in ppis if p.hr is not None]
@@ -325,8 +370,12 @@ def _cv_band(std: float | None, avg: float | None) -> int:
     return 3
 
 
-def _duration_band(hours: float) -> int:
-    """Sleep-duration band: 0=>8h, 1=6.5-8h, 2=5-6.5h, 3=<5h (boom §2)."""
+def _duration_band(hours: float | None) -> int | None:
+    """Sleep-duration band: 0=>8h, 1=6.5-8h, 2=5-6.5h, 3=<5h (boom §2).
+    ``None`` when the night has no sleep data (cross-day doc §5) — the caller
+    then leaves ``sleep_score`` unscored instead of banding a fabricated value."""
+    if hours is None:
+        return None
     if hours > 8:
         return 0
     if hours >= 6.5:
@@ -352,14 +401,21 @@ def _temporary_status(
     baselines: dict[str, Any],
     past_summaries: list[DailySummary],
     load_score: int,
-) -> tuple[int, int, int, int, bool]:
+) -> tuple[int, int, int | None, int, bool]:
     """First-7-days temporary status (boom §6): carry the prior morning score
-    forward with fixed add/subtract deltas, including the SpO2 night delta."""
+    forward with fixed add/subtract deltas, including the SpO2 night delta.
+
+    The sleep-score component stays ``None`` when the night has no settled sleep
+    record (cross-day doc §5: no data → no sleep score), in both the first-day
+    and the carry-forward paths."""
+    sleep_component: int | None = (
+        STATUS_SLEEP_DEFAULT if metrics["sleep_duration_h"] is not None else None
+    )
     if baselines["valid_days_count"] == 0:
         return (
             STATUS_TEMP_FIRST_DAY,
             STATUS_BASE,
-            STATUS_SLEEP_DEFAULT,
+            sleep_component,
             load_score,
             True,
         )
@@ -367,9 +423,13 @@ def _temporary_status(
     prev = past_summaries[0]
     prev_score = prev.status_score or STATUS_TEMP_FIRST_DAY
 
-    # Δ_sleep: >=8h +5; 6.5-8h 0; 5-6.5h -5; <5h -10.
+    # Δ_sleep: >=8h +5; 6.5-8h 0; 5-6.5h -5; <5h -10. A night with no sleep
+    # data (cross-day doc §5) contributes no delta — never banded from a
+    # fabricated duration.
     dur = metrics["sleep_duration_h"]
-    if dur >= 8:
+    if dur is None:
+        delta_sleep = 0
+    elif dur >= 8:
         delta_sleep = 5
     elif dur >= 6.5:
         delta_sleep = 0
@@ -418,7 +478,7 @@ def _temporary_status(
             90,
         )
     )
-    return status_score, STATUS_BASE, STATUS_SLEEP_DEFAULT, load_score, True
+    return status_score, STATUS_BASE, sleep_component, load_score, True
 
 
 def _deduction_bonus(
@@ -523,15 +583,20 @@ def _calculate_status_score(
 
     # Formal algorithm: sleep score from duration band x bedtime-lateness band (§2).
     # Recommended bedtime = 7-day avg bedtime - 1h; lateness = actual - recommended.
-    if baselines["bed_time_avg"] is not None:
-        lateness_min = (
-            metrics["bed_time_h"] - (baselines["bed_time_avg"] - 1.0)
-        ) * 60.0
-    else:
-        lateness_min = 0.0
-    sleep_row = _duration_band(metrics["sleep_duration_h"])
-    sleep_col = _lateness_band(lateness_min)
-    sleep_score = round(STATUS_BASE / STATUS_WEIGHT_MATRIX[sleep_row][sleep_col])
+    # No settled sleep record (§5) → no sleep band: the score is the base score +
+    # deductions/bonuses only, and ``sleep_score`` stays None (unscored, never 0).
+    sleep_score: int | None = None
+    if metrics["sleep_duration_h"] is not None and metrics["bed_time_h"] is not None:
+        if baselines["bed_time_avg"] is not None:
+            lateness_min = (
+                metrics["bed_time_h"] - (baselines["bed_time_avg"] - 1.0)
+            ) * 60.0
+        else:
+            lateness_min = 0.0
+        sleep_row = _duration_band(metrics["sleep_duration_h"])
+        sleep_col = _lateness_band(lateness_min)
+        if sleep_row is not None:
+            sleep_score = round(STATUS_BASE / STATUS_WEIGHT_MATRIX[sleep_row][sleep_col])
 
     # Formal deduction/bonus (boom §3-§4): worst-tier-per-metric, summed across
     # the three metrics + SpO2. This is the additive reading of §3/§4 — each
@@ -539,7 +604,12 @@ def _calculate_status_score(
     # sum can reach -40/+30. F-10 clamps the final score to the UI range below.
     deduction_points, bonus_points, adjustment = _deduction_bonus(metrics, baselines)
     # F-10: the spec UI range is 0-100 but the formal sum is unbounded; clamp.
-    status_score = int(np.clip(base_score + sleep_score + adjustment, 0, 100))
+    # Without a sleep score (§5: no data → no score) the day's status is the
+    # base score + adjustment only — never a fabricated sleep component.
+    if sleep_score is None:
+        status_score = int(np.clip(base_score + adjustment, 0, 100))
+    else:
+        status_score = int(np.clip(base_score + sleep_score + adjustment, 0, 100))
     return (
         status_score,
         base_score,
@@ -553,6 +623,11 @@ def _calculate_status_score(
 
 def recover_start_energy(session: Session, device_id: int, target_date: date) -> float:
     """Morning start energy E_d for ``target_date`` (spec §8 energy recovery).
+
+    .. deprecated:: superseded by the continuous energy trajectory
+       (cross-day doc §4): the per-minute path no longer rebases on a nightly
+       E_d — ``MinuteMetric.energy_pressure`` carries one unbroken trajectory.
+       Retained for the §8 F_d-rolling tests and offline migration tooling.
 
     Recovers one overnight step off the most recent *valid* day-end energy
     ``F_d`` (``DailySummary.energy_end_f``, ``None`` when a day is incomplete)
@@ -626,23 +701,23 @@ def _compute_body_state_modifier_t(
 
 
 def _aggregate_night_spo2(
-    session: Session, device_id: int, target_date: date
+    session: Session,
+    device_id: int,
+    day_start_dt: datetime,
+    day_end_dt: datetime,
 ) -> tuple[float | None, float | None]:
-    """Night-level SpO2 mean/min from raw PPI.spo2 (boom §4, gap item 3).
+    """Night-level SpO2 mean/min from raw PPI.spo2 (boom §4, gap item 3), over
+    the load-day range (cross-day doc §2: the day runs wake-to-wake).
 
     PPI.spo2 = 0 means "not reported," so 0/None readings are filtered out.
-    Returns (mean, min) over the night's reported readings, or (None, None).
+    Returns (mean, min) over the day's reported readings, or (None, None).
     """
-    night_start = datetime.combine(target_date, datetime.min.time()) + timedelta(
-        hours=NIGHT_START_HOUR
-    )
-    night_end = night_start + timedelta(days=1)
     readings: list[float] = []
     for spo2 in session.exec(
         select(PPI.spo2)
         .where(PPI.device_id == device_id)
-        .where(col(PPI.time) >= night_start)
-        .where(col(PPI.time) < night_end)
+        .where(col(PPI.time) >= day_start_dt)
+        .where(col(PPI.time) < day_end_dt)
     ).all():
         if spo2 and spo2 > 0:
             readings.append(float(spo2))
@@ -654,11 +729,13 @@ def _aggregate_night_spo2(
 def _nonsport_hr_mean(
     session: Session,
     device_id: int,
-    target_date: date,
+    day_start_dt: datetime,
+    day_end_dt: datetime,
     hr_max: float,
     hr_rest: float,
 ) -> float | None:
-    """Per-day mean HR over non-exercise, non-sleep PPI (boom §5 baseline).
+    """Per-day mean HR over non-exercise, non-sleep PPI (boom §5 baseline), over
+    the load-day range (cross-day doc §2).
 
     Classification is switchable via config.NON_SPORT_STRATEGY so both candidate
     definitions can be tried:
@@ -667,14 +744,12 @@ def _nonsport_hr_mean(
       "activity"  -- PPI.activity in {RELAXED, LOW_ACTIVITY} (awake, non-sport).
     Returns the mean HR, or None if no qualifying PPI falls in the day.
     """
-    day_start = datetime.combine(target_date, datetime.min.time())
-    day_end = day_start + timedelta(days=1)
     rows = list(
         session.exec(
             select(PPI)
             .where(PPI.device_id == device_id)
-            .where(col(PPI.time) >= day_start)
-            .where(col(PPI.time) < day_end)
+            .where(col(PPI.time) >= day_start_dt)
+            .where(col(PPI.time) < day_end_dt)
         ).all()
     )
     readings: list[float] = []
@@ -734,7 +809,7 @@ _DEFAULT_BOOM_GO_TEXT = (
 def _generate_boom_go_text(
     energy_pct: int,
     status_score: int,
-    sleep_score: int,
+    sleep_score: int | None,
     load_score: int,
     resting_hr: float | None,
     hrv: float | None,
@@ -753,7 +828,7 @@ def _generate_boom_go_text(
 
     ctx_lines = [
         f"储能百分比: {energy_pct}%",
-        f"综合状态分: {status_score}/100 | 睡眠分: {sleep_score} | 负荷分: {load_score}",
+        f"综合状态分: {status_score}/100 | 睡眠分: {sleep_score if sleep_score is not None else '-'} | 负荷分: {load_score}",
         f"静息心率: {resting_hr if resting_hr is not None else '?'}bpm | 血氧: {spo2 if spo2 is not None else '?'}%",
         f"HRV(RMSSD): {hrv if hrv is not None else '?'}ms",
     ]
@@ -776,42 +851,141 @@ def _generate_boom_go_text(
     return reply.strip()
 
 
+def _supercomp_text(
+    atl: float | None, ctl: float | None, tsb: float | None
+) -> str:
+    """Computed 超量恢复黄金窗口 text (cross-day doc §4: the golden window is a
+    real, continuously-derived state — never a hardcoded string).
+
+    This codebase's TSB = ATL − CTL (config: positive => recent load above
+    baseline, i.e. fatigued). Supercompensation is the state where fitness (CTL)
+    is built up while fatigue (ATL) has dissipated → TSB clearly negative:
+
+    * ``ctl >= 30`` and ``tsb <= -10`` → in the golden window (hard training OK)
+    * ``tsb <= 0``                     → approaching the window
+    * otherwise                        → fatigue accumulating, recovery training
+    * no finalized ATL/CTL yet         → the neutral default text
+
+    Thresholds are engineering defaults pending a product spec; the point of the
+    change is that the value is *computed from the training-load state* and
+    follows the wake-anchored day cycle instead of a frozen "次日 10:00 – 14:00".
+    """
+    if atl is None or ctl is None or tsb is None:
+        return "状态积累中，暂无超量恢复窗口"
+    if ctl >= 30 and tsb <= -10:
+        return "已处于超量恢复黄金窗口，可安排高强度训练"
+    if tsb <= 0:
+        return "接近超量恢复黄金窗口，注意恢复"
+    return "疲劳累积中，建议恢复性训练"
+
+
+def _latest_atlctl(
+    session: Session, device_id: int
+) -> tuple[float | None, float | None, float | None]:
+    """The most recent finalized (atl, ctl, tsb) triple — the current training
+    state until the open day closes."""
+    row = session.exec(
+        select(DailySummary)
+        .where(DailySummary.device_id == device_id)
+        .where(col(DailySummary.atl).isnot(None))
+        .order_by(col(DailySummary.summary_date).desc())
+    ).first()
+    if row is None:
+        return None, None, None
+    return row.atl, row.ctl, row.tsb
+
+
+def _start_energy_snapshot(
+    session: Session, device_id: int, day: date, device: Device | None = None
+) -> float:
+    """Continuous energy at the start of *day* (cross-day doc §4: energy is one
+    unbroken trajectory — no nightly E_d rebase). The snapshot is the first
+    minute's ``total_energy`` of the day, else the last minute before the day
+    starts, else ``FIRST_ENERGY`` (first enablement). Stored on
+    ``energy_start_e`` for the §4.1 charge/consume display only; the per-minute
+    curve never rebases on it."""
+    day_start_dt = day_start(session, device, day)
+    first = session.exec(
+        select(MinuteMetric)
+        .where(MinuteMetric.device_id == device_id)
+        .where(MinuteMetric.night_date == day)
+        .order_by(col(MinuteMetric.timestamp).asc())
+        .limit(1)
+    ).first()
+    if first is not None:
+        return first.total_energy / 100.0
+    prev = session.exec(
+        select(MinuteMetric)
+        .where(MinuteMetric.device_id == device_id)
+        .where(col(MinuteMetric.timestamp) < day_start_dt)
+        .where(col(MinuteMetric.total_energy).isnot(None))
+        .order_by(col(MinuteMetric.timestamp).desc())
+        .limit(1)
+    ).first()
+    if prev is not None:
+        return prev.total_energy / 100.0
+    return FIRST_ENERGY
+
+
 # --- MAIN ORCHESTRATOR FUNCTION ---
 
 
 def process_daily_summary(device_id: int, target_date: date) -> DailySummary | None:
-    """Computes and stores the DailySummary for a specific device and calendar date."""
+    """Computes and stores the DailySummary for one **load day** (cross-day doc
+    §1/§2: the day runs wake-to-wake; ``target_date`` is the load-day label —
+    the wake date of the night that opened it).
+
+    Night attribution (§5): the day's sleep fields come from the main ``Sleep``
+    record whose **wake** falls on ``target_date`` (``Sleep.night_date``), and
+    its nightly windows are selected by overlap with that record's ``[bed,
+    wake]`` interval — never by the 08:00-folded ``WindowMetric.night_date``
+    bucket, which splits a straddling night across two dates. A day with no
+    settled record still gets a summary (all-nighter / device-off days are real
+    days) but with **no sleep metrics** (§5: no data → no sleep score).
+    """
     with Session(engine) as session:
-        # 1. Fetch Sleep and Window Metric records. Sleep.night_date is a
-        # property (night_key of its timestamp), not a column, so the night is
-        # matched by the time window [target 08:00, +1 day). A night can hold
-        # several Sleep records (a main overnight plus a nap/partial folded into
-        # the same date), so use the longest-sleep one — the night's main sleep —
-        # which is what the sleep endpoints surface too.
-        night_start_dt = datetime(
-            target_date.year, target_date.month, target_date.day, NIGHT_START_HOUR
-        )
-        night_end_dt = night_start_dt + timedelta(days=1)
-        sleep_rows = session.exec(
-            select(Sleep)
-            .where(Sleep.device_id == device_id)
-            .where(col(Sleep.time) >= night_start_dt)
-            .where(col(Sleep.time) < night_end_dt)
-        ).all()
-        sleep_record = max(
-            sleep_rows, key=lambda r: r.total_sleep_seconds
-        ) if sleep_rows else None
+        device = session.exec(select(Device).where(Device.id == device_id)).first()
 
-        night_windows = session.exec(
-            select(WindowMetric)
-            .where(WindowMetric.device_id == device_id)
-            .where(WindowMetric.night_date == target_date)
-            .order_by(col(WindowMetric.window_start).asc())
-        ).all()
+        # 1. The day's night: main Sleep record attributed by wake date (§5).
+        sleep_record = main_record_for_day(session, device_id, target_date)
 
+        # Nightly windows: overlap with the settled night's [bed, wake] (the
+        # nights.night_windows rule, inlined to keep this module import-light).
+        night_windows: list[WindowMetric] = []
+        if sleep_record is not None:
+            bed = sleep_record.time - timedelta(
+                seconds=sleep_record.sleep_onset_time
+            )
+            wake = sleep_record.time - timedelta(seconds=sleep_record.awake_time)
+            if wake > bed:
+                night_windows = list(
+                    session.exec(
+                        select(WindowMetric)
+                        .where(WindowMetric.device_id == device_id)
+                        .where(col(WindowMetric.window_start) < wake)
+                        .where(col(WindowMetric.window_end) > bed)
+                        .order_by(col(WindowMetric.window_start).asc())
+                    ).all()
+                )
         if not night_windows:
-            return None
-        morning_hr = _morning_hr_series(session, device_id, target_date)
+            # No settled night (or no overlapping windows): fall back to the
+            # night_date bucket — best effort for legacy devices without sleep
+            # uploads. A day with neither a record nor any window has no data:
+            # no summary row is created (the pipeline retries later days).
+            night_windows = list(
+                session.exec(
+                    select(WindowMetric)
+                    .where(WindowMetric.device_id == device_id)
+                    .where(WindowMetric.night_date == target_date)
+                    .order_by(col(WindowMetric.window_start).asc())
+                ).all()
+            )
+            if not night_windows and sleep_record is None:
+                return None
+
+        # The load-day PPI range [wake/fallback boundary, next boundary) (§2).
+        day_start_dt, day_end_dt = _day_range(session, device, target_date)
+        morning_hr = _morning_hr_series(session, device_id, day_start_dt, day_end_dt)
 
         # 2. Extract sleep/HRV metrics & fetch past summaries
         metrics = _extract_sleep_metrics(sleep_record, list(night_windows), morning_hr)
@@ -828,17 +1002,17 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
                 .limit(7)
             ).all()
         )
-        device = session.exec(select(Device).where(Device.id == device_id)).first()
         _, hr_max = _hr_params(device, past_summaries)
         # Spec §7: raise HR_max for this day if a sustained (≥5 s) HR exceeds it.
-        hr_max = _update_hr_max(session, device_id, target_date, hr_max)
+        hr_max = _update_hr_max(session, device_id, day_start_dt, day_end_dt, hr_max)
         spo2_night_avg, spo2_night_min = _aggregate_night_spo2(
-            session, device_id, target_date
+            session, device_id, day_start_dt, day_end_dt
         )
         nonsport_hr = _nonsport_hr_mean(
             session,
             device_id,
-            target_date,
+            day_start_dt,
+            day_end_dt,
             hr_max,
             metrics["rest_hr_val"] or DEFAULT_HR_REST,
         )
@@ -856,7 +1030,8 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
             bonus_points,
         ) = _calculate_status_score(metrics, baselines, past_summaries)
         t_d = _compute_body_state_modifier_t(metrics, baselines)
-        start_e = recover_start_energy(session, device_id, target_date)
+        # Continuous energy snapshot at the day's start (§4: no nightly rebase).
+        start_e = _start_energy_snapshot(session, device_id, target_date, device)
 
         energy_pct = round(100 * max(0.0, min(1.0, start_e)))
         coaching_text = _generate_boom_go_text(
@@ -868,6 +1043,10 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
             baselines.get("hrv_night_avg"),
             metrics.get("spo2_night_avg"),
         )
+        # Computed golden-window text from the latest finalized training state
+        # (cross-day doc §4 — never a hardcoded string). Refreshed again at
+        # finalize once the day's own ATL/CTL/TSB land.
+        supercomp = _supercomp_text(*_latest_atlctl(session, device_id))
 
         # 4. Upsert DailySummary
         existing = session.exec(
@@ -910,7 +1089,7 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
             # Trestorative values); left untouched here so the hard-coded
             # placeholder no longer overwrites them on daily recomputes.
             existing.boom_go_text = coaching_text
-            existing.supercomp_time = "次日 10:00 – 14:00"
+            existing.supercomp_time = supercomp
             existing.training_suggestion = "中高强度训练（阈值 / 间歇）"
             existing.training_duration = "60–90分钟"
             existing.training_target = "提升能力上限（耐力/阈值）"
@@ -956,7 +1135,7 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
                 # Trestorative values); the recovery stage fills them on settled
                 # nights instead of a hard-coded placeholder.
                 boom_go_text=coaching_text,
-                supercomp_time="次日 10:00 – 14:00",
+                supercomp_time=supercomp,
                 training_suggestion="中高强度训练（阈值 / 间歇）",
                 training_duration="60–90分钟",
                 training_target="提升能力上限（耐力/阈值）",
@@ -1017,19 +1196,33 @@ def _build_minute_metric(
     is_female: bool,
     hr_rest: float,
     hr_max: float,
-    e_d: float,
     t_d: float,
     prev_s1: float,
     prev_tss: float,
-) -> tuple[MinuteMetric, float, float]:
-    """Builds one MinuteMetric for a 1-min bin and returns it with the new
-    cumulative S1/tss. F_(d,t) uses the fixed morning E_d/T_d with the cumulative
-    total load (spec §8), so the same load is never deducted twice."""
+    pressure: float,
+    dt_s: float,
+) -> tuple[MinuteMetric, float, float, float]:
+    """Builds one MinuteMetric for a 1-min bin; returns it with the new
+    cumulative S1/tss and the updated continuous energy pressure.
+
+    Energy (cross-day doc §4: 「储能值…全天连续计算…不进行人为清零或重置」):
+    a single unbroken pressure trajectory ``P(t) = P·exp(−Δt/τ) + load_delta``
+    (τ = ``TAU_BASE``) feeds ``F = FIRST_ENERGY − 0.5·T_d·sigmoid(P)``. P is
+    seeded from the previous stored minute and never rebases at a day boundary,
+    midnight, bedtime or wake — the old per-night E_d rebase (spec §8's day-
+    indexed E_d/F_d) is superseded. ``T_d`` remains the daily body-state
+    modifier. The per-day cumulative S1/tss (the load curve) still resets at
+    the day boundary — that reset IS the product rule (§2: 重新累计)."""
     delta_s1, delta_tss = _minute_load_increment(is_female, hr_rest, hr_max, heart_rate)
+    delta = delta_s1 + delta_tss
     current_s1 = prev_s1 + delta_s1
     current_tss = prev_tss + delta_tss
     total_load = current_s1 + current_tss
-    f_dt = max(ENERGY_FLOOR, min(ENERGY_CEIL, e_d - 0.5 * t_d * _sigmoid(total_load)))
+    pressure = pressure * math.exp(-max(dt_s, 0.0) / (TAU_BASE * 3600.0)) + delta
+    f_dt = max(
+        ENERGY_FLOOR,
+        min(ENERGY_CEIL, FIRST_ENERGY - 0.5 * t_d * _sigmoid(pressure)),
+    )
     total_energy = round(100 * max(0.0, min(1.0, f_dt)))
     metric = MinuteMetric(
         device_id=device_id,
@@ -1040,13 +1233,14 @@ def _build_minute_metric(
         tss_load=current_tss,
         total_load=total_load,
         total_energy=total_energy,
+        energy_pressure=pressure,
         heart_rate_zone=_hr_zone(heart_rate, hr_rest, hr_max),
         steps=0,
         calories=0.0,
-        load_delta=delta_s1 + delta_tss,
+        load_delta=delta,
         tss_delta=delta_tss,
     )
-    return metric, current_s1, current_tss
+    return metric, current_s1, current_tss, pressure
 
 
 def _resolve_hr_rest(
@@ -1079,10 +1273,14 @@ def process_minute_metric(device_id: int) -> int:
     """Bins un-evaluated PPI into 1-minute average-HR buckets and persists one
     MinuteMetric per bucket (spec §7: load accumulates per minute, not per second).
 
-    Buckets are built from PPI already ordered by time, so iterating the bucket
-    dict in insertion order is chronological. The cumulative S1/tss is carried
-    forward per night_date, seeded from that night's last stored MinuteMetric, and
-    the whole batch is written in a single commit (replaces the per-PPI commit).
+    Buckets are built from PPI already ordered by time. Each minute is keyed to
+    its **load day** via the dynamic boundary (``dayboundary``: the night's real
+    wake, or the 08:00-style fallback while the night is unresolved — cross-day
+    doc §1/§2), so load accumulates continuously across midnight and re-accumulates
+    from the real wake-up. The cumulative S1/tss is carried forward per load day,
+    seeded from that day's last stored MinuteMetric; the energy pressure P(t) is
+    one continuous trajectory seeded from the last stored minute (§4: never reset
+    at a boundary). The whole batch is written in a single commit.
     Returns the number of buckets written.
     """
     with Session(engine) as session:
@@ -1113,7 +1311,13 @@ def process_minute_metric(device_id: int) -> int:
                 .order_by(col(PPI.time).asc())
                 .limit(1)
             ).first()
-            start_time = earliest_ppi.time if earliest_ppi else datetime.min
+            # Seed 1s BELOW the first row: the fetch below is `time > start_time`
+            # (the last row of a batch is the new cursor and must not be
+            # re-processed), so seeding AT the first row would drop it — and its
+            # whole minute bucket — forever (cross-day doc §7: no data loss).
+            start_time = (
+                earliest_ppi.time - timedelta(seconds=1) if earliest_ppi else datetime.min
+            )
 
         # Fetch all PPI records newer than the last processed minutely timestamp
         unprocessed_ppi = session.exec(
@@ -1126,15 +1330,14 @@ def process_minute_metric(device_id: int) -> int:
         if not unprocessed_ppi:
             return 0
 
-        # 1. Bin PPI into 1-minute average-HR buckets keyed by (night_date, minute).
+        # 1. Bin PPI into 1-minute average-HR buckets keyed by minute.
         #    Insertion order follows the time-ordered PPI, so it is chronological.
-        buckets: dict[tuple[date, datetime], list[float]] = {}
+        buckets: dict[datetime, list[float]] = {}
         for p in unprocessed_ppi:
             if not p.hr:  # 0 / missing HR contributes no load
                 continue
-            night = night_key(p.time, NIGHT_START_HOUR)
             minute_start = p.time.replace(second=0, microsecond=0)
-            buckets.setdefault((night, minute_start), []).append(float(p.hr))
+            buckets.setdefault(minute_start, []).append(float(p.hr))
 
         if not buckets:
             progress.end_time = unprocessed_ppi[-1].time
@@ -1142,13 +1345,23 @@ def process_minute_metric(device_id: int) -> int:
             session.commit()
             return 0
 
-        involved_nights = {night for (night, _) in buckets}
+        # 1b. Load-day assignment (cross-day doc §1/§2): each minute keys to the
+        #     dynamic boundary in effect at that moment — the night's real wake,
+        #     or the 08:00-style fallback while the night is unresolved. Minute
+        #     00:00–wake stays in the *previous* day (midnight only rolls the
+        #     calendar label, §1); minutes from the wake on start the new day.
+        #     Segments are resolved once per batch (a handful of boundary events),
+        #     not once per second.
+        t0 = min(buckets)
+        t1 = max(buckets) + timedelta(minutes=1)
+        segments = boundaries_over(session, device, t0, t1)
+        involved_days = {day_at(segments, m) for m in buckets}
 
-        # 2. Day reference values (e_d, t_d, hr_rest, hr_max) per involved night.
+        # 2. Day reference values (t_d, hr_rest, hr_max) per involved day.
         summaries = session.exec(
             select(DailySummary)
             .where(DailySummary.device_id == device_id)
-            .where(col(DailySummary.summary_date).in_(list(involved_nights)))
+            .where(col(DailySummary.summary_date).in_(list(involved_days)))
         ).all()
         summary_by_date = {s.summary_date: s for s in summaries}
 
@@ -1169,57 +1382,64 @@ def process_minute_metric(device_id: int) -> int:
             .where(Sleep.device_id == device_id)
             .order_by(col(Sleep.time).asc())
         ).all():
-            # A night can hold several Sleep records (a main overnight plus a
-            # nap); use the main night's rest HR — the longest-sleep record that
-            # carries one — so a later nap does not shadow it.
+            # Keyed by the record's wake date (``Sleep.night_date``, cross-day
+            # doc §5) — the same key the minute buckets use. A night can hold
+            # several records (main overnight + nap): the longest-sleep one that
+            # carries a rest HR wins, so a later nap does not shadow it.
             if not s.heart_rate_rest:
                 continue
-            night = night_key(s.time, NIGHT_START_HOUR)
+            night = s.night_date
             if s.total_sleep_seconds > best_seconds.get(night, -1):
                 best_seconds[night] = s.total_sleep_seconds
                 sleep_by_night[night] = float(s.heart_rate_rest)
 
-        # 3. Existing MinuteMetrics per night: seed the cumulative S1/tss from the
+        # 3. Existing MinuteMetrics per day: seed the cumulative S1/tss from the
         #    last stored bucket and map by timestamp for upsert.
-        existing_by_ts: dict[tuple[date, datetime], MinuteMetric] = {}
-        last_by_night: dict[date, MinuteMetric] = {}
-        for night in involved_nights:
+        existing_by_ts: dict[datetime, MinuteMetric] = {}
+        last_by_day: dict[date, MinuteMetric] = {}
+        for day in involved_days:
             rows = session.exec(
                 select(MinuteMetric)
                 .where(MinuteMetric.device_id == device_id)
-                .where(MinuteMetric.night_date == night)
+                .where(MinuteMetric.night_date == day)
                 .order_by(col(MinuteMetric.timestamp).asc())
             ).all()
             for r in rows:
-                existing_by_ts[(r.night_date, r.timestamp)] = r
-                last_by_night[night] = r
+                existing_by_ts[r.timestamp] = r
+                last_by_day[day] = r
 
-        # 4. Walk buckets in (chronological) insertion order; accumulate per night.
-        cur_night: date | None = None
+        # 3b. Continuous energy trajectory seed (cross-day doc §4): P evolves
+        #     from the last stored minute's pressure — one trajectory across ALL
+        #     day boundaries, never reset. No stored pressure yet → P starts 0.
+        last_p = session.exec(
+            select(MinuteMetric)
+            .where(MinuteMetric.device_id == device_id)
+            .where(col(MinuteMetric.energy_pressure).isnot(None))
+            .order_by(col(MinuteMetric.timestamp).desc())
+            .limit(1)
+        ).first()
+        pressure = float(last_p.energy_pressure) if last_p is not None else 0.0
+        prev_ts: datetime | None = last_p.timestamp if last_p is not None else None
+
+        # 4. Walk buckets chronologically; accumulate per load day, evolve P.
+        cur_day: date | None = None
         cur_s1 = 0.0
         cur_tss = 0.0
-        # A night whose summary is not yet written recovers E_d on the fly; cache
-        # it per night so the query runs once, not once per minute of the night.
-        recovered_e_d: dict[date, float] = {}
-        for night, minute_start in buckets:
-            if night != cur_night:
-                last = last_by_night.get(night)
+        for minute_start in sorted(buckets):
+            day = day_at(segments, minute_start)
+            if day != cur_day:
+                last = last_by_day.get(day)
                 cur_s1 = last.s1_load if last else 0.0
                 cur_tss = last.tss_load if last else 0.0
-                cur_night = night
+                cur_day = day
 
-            hrs = buckets[(night, minute_start)]
+            hrs = buckets[minute_start]
             avg_hr = sum(hrs) / len(hrs)
 
-            summary = summary_by_date.get(night)
-            hr_rest = _resolve_hr_rest(night, summary, latest_summary, sleep_by_night)
+            summary = summary_by_date.get(day)
+            hr_rest = _resolve_hr_rest(day, summary, latest_summary, sleep_by_night)
             if summary:
                 hr_max = summary.hr_max or DEFAULT_HR_MAX
-                e_d = (
-                    summary.energy_start_e
-                    if summary.energy_start_e is not None
-                    else FIRST_ENERGY
-                )
                 t_d = (
                     summary.body_state_modifier_t
                     if summary.body_state_modifier_t is not None
@@ -1227,36 +1447,36 @@ def process_minute_metric(device_id: int) -> int:
                 )
             else:
                 _, hr_max = _hr_params(device, [])
-                # Night's summary isn't written yet: recover E_d off the last
-                # valid F_d (same helper the summary stage uses) instead of a
-                # full-tank FIRST_ENERGY, so the first minutes of the night read
-                # the recovered value, not 100.
-                if night not in recovered_e_d:
-                    recovered_e_d[night] = recover_start_energy(session, device_id, night)
-                e_d = recovered_e_d[night]
                 t_d = 1.0
 
-            metric, cur_s1, cur_tss = _build_minute_metric(
+            dt_s = (
+                (minute_start - prev_ts).total_seconds() if prev_ts is not None else 60.0
+            )
+            metric, cur_s1, cur_tss, pressure = _build_minute_metric(
                 device_id,
-                night,
+                day,
                 minute_start,
                 avg_hr,
                 is_female,
                 hr_rest,
                 hr_max,
-                e_d,
                 t_d,
                 cur_s1,
                 cur_tss,
+                pressure,
+                dt_s,
             )
+            prev_ts = minute_start
 
-            existing = existing_by_ts.get((night, minute_start))
+            existing = existing_by_ts.get(minute_start)
             if existing is not None:
                 existing.heart_rate = metric.heart_rate
                 existing.s1_load = metric.s1_load
                 existing.tss_load = metric.tss_load
                 existing.total_load = metric.total_load
                 existing.total_energy = metric.total_energy
+                existing.energy_pressure = metric.energy_pressure
+                existing.night_date = metric.night_date
                 existing.heart_rate_zone = metric.heart_rate_zone
                 existing.load_delta = metric.load_delta
                 existing.tss_delta = metric.tss_delta
@@ -1528,16 +1748,22 @@ def process_hourly_status(device_id: int) -> int:
 
 def process_daily_summary_pipeline(device_id: int) -> int:
     """
-    Computes daily summaries day-by-day from the earliest available PPI up to the
-    device's local today, finalizing each closed day (energy / ATL / CTL / TSB).
+    Computes daily summaries day-by-day from the earliest available PPI up to
+    the device's current **load day** (``dayboundary``: wake-anchored, cross-day
+    doc §1/§2 — not the server calendar date).
 
-    Closed days (``< today``) are processed once each and the cursor advances past
-    every one of them, summary or not, so a genuinely empty night (no PPI) does not
-    stall later days. The *open* (current) day is instead recomputed on every pass,
-    independent of the cursor: its data still arrives after local midnight, and the
-    cursor is left at the last *closed* day so the open day is re-processed rather
-    than frozen at its 00:00 (empty) snapshot. That is what previously left an active
-    device that started streaming mid-day with a zeroed ``/go`` forever.
+    The cursor loop processes each past day once (summary or not, so a genuinely
+    empty night does not stall later days) and leaves the cursor at the last
+    closed day. The *open* (current) load day is recomputed on every pass,
+    independent of the cursor: its data still arrives after local midnight, and
+    freezing it at a 00:00 (empty) snapshot is what previously left an active
+    device with a zeroed ``/go`` forever.
+
+    Finalization is **deferred** (cross-day doc §1): a day is no longer frozen
+    ~10 s after midnight — its minutes keep arriving until the day's boundary
+    (wake / fallback) passes, and ``finalize_daily_summaries`` closes days whose
+    boundary has passed, re-finalizing when new minutes landed and repairing the
+    ATL/CTL chain after any total changed.
     """
     with Session(engine) as session:
         device = session.exec(select(Device).where(Device.id == device_id)).first()
@@ -1563,7 +1789,7 @@ def process_daily_summary_pipeline(device_id: int) -> int:
         if not earliest_ppi:
             return 0  # No PPI data available yet to form summaries
 
-        earliest_date = night_key(earliest_ppi.time, NIGHT_START_HOUR)
+        earliest_date = resolve_boundary(session, device, earliest_ppi.time).day
 
         if not progress:
             start_date = earliest_date
@@ -1583,19 +1809,20 @@ def process_daily_summary_pipeline(device_id: int) -> int:
         ) - timedelta(days=1)
         last_processed_date = last_processed_dt.date()
 
-        today = _today_local(device)
+        # The day axis is the *load* day (wake-anchored), not the calendar date
+        # (cross-day doc §1/§2).
+        today = resolve_load_day(session, device, datetime.now()).day
         target_date = last_processed_date + timedelta(days=1)
 
         processed_count = 0
         # Closed days: process each once and advance the cursor past it whether or
         # not a summary was produced, so a genuinely empty night does not stall
-        # later days (PPI is appended chronologically, so a closed date gains no
-        # windows after it is passed).
+        # later days. Finalization is deferred to finalize_daily_summaries below
+        # (a closed *calendar* day is not a closed *load* day until its boundary
+        # passes — cross-day doc §1).
         while target_date < today:
             if process_daily_summary(device_id, target_date) is not None:
                 processed_count += 1
-                # Close the day so the next day's E_d chains off this F_d
-                _finalize_one_day(device_id, target_date)
             # Advance progress cursor (naive local midnight, matches storage)
             progress.end_time = datetime(
                 target_date.year, target_date.month, target_date.day
@@ -1604,29 +1831,81 @@ def process_daily_summary_pipeline(device_id: int) -> int:
             session.commit()
             target_date += timedelta(days=1)
 
-        # Open (current) day: recompute a rolling summary every cycle,
+        # Open (current) load day: recompute a rolling summary every cycle,
         # independent of the cursor, so data arriving after local midnight is
         # reflected and a mid-day-starting device is not frozen at its empty
         # 00:00 snapshot. The cursor stays at the last *closed* day, so the day
-        # is closed+finalized once it rolls into the past.
+        # is closed+finalized once its boundary passes.
         if process_daily_summary(device_id, today) is not None:
             processed_count += 1
 
-        # Backfill any closed days created earlier that were never finalized.
+        # §7 late sync: a day whose data arrived after the cursor passed it
+        # (multi-day offline, re-synced by actual event time) still needs its
+        # summary row — create rows for recent closed days that have minute
+        # data but no summary.
+        _ensure_late_day_summaries(session, device, device_id, today)
+
+        # Deferred finalize pass: close days whose boundary passed, re-finalize
+        # changed days, repair the ATL/CTL chain.
         finalize_daily_summaries(device_id)
 
         return processed_count
 
 
-def _finalize_one_day(device_id: int, target_date: date) -> None:
-    """Closes a single day: total load/tss from per-minute deltas, the energy F_d,
-    and the ATL/CTL/TSB chain. Idempotent (skips days already closed).
+def _ensure_late_day_summaries(
+    session: Session, device: Device | None, device_id: int, today: date
+) -> None:
+    """Cross-day doc §7: 「用户多天未同步设备，重新同步后需要按照数据实际发生的
+    时间恢复所有记录」— the per-minute stage backfills MinuteMetrics for late
+    data, but a day the DAILY_SUMMARY cursor passed while empty would never get
+    its summary row. Create rows for recent closed days that have minutes but no
+    summary (bounded lookback; the finalize pass then closes them)."""
+    since = today - timedelta(days=REKEY_LOOKBACK_DAYS)
+    summarized = set(
+        session.exec(
+            select(DailySummary.summary_date)
+            .where(DailySummary.device_id == device_id)
+            .where(col(DailySummary.summary_date) >= since)
+            .where(col(DailySummary.summary_date) < today)
+        ).all()
+    )
+    with_minutes = {
+        row
+        for row in session.exec(
+            select(MinuteMetric.night_date)
+            .where(MinuteMetric.device_id == device_id)
+            .where(col(MinuteMetric.night_date) >= since)
+            .where(col(MinuteMetric.night_date) < today)
+            .distinct()
+        ).all()
+    }
+    for day in sorted(with_minutes - summarized):
+        process_daily_summary(device_id, day)
+
+
+def _finalize_one_day(device_id: int, target_date: date, force: bool = False) -> None:
+    """Closes a single load day: total load/tss from per-minute deltas, the
+    energy F_d snapshot, and the ATL/CTL/TSB chain.
+
+    Idempotent, and **re-finalizable** (cross-day doc §1): a day already
+    finalized is skipped only when its minutes have not changed since
+    (``last_valid_energy_ts`` == the latest minute's timestamp). Minutes that
+    land after the calendar midnight but before the day's *boundary* (the 00:00
+    → wake window) trigger a re-finalize, so the day total finally includes
+    them — the old code froze the day at midnight and dropped that load.
+    ``force=True`` re-finalizes unconditionally (ATL/CTL chain repair after an
+    earlier day's total changed).
+
+    Energy (cross-day doc §4): ``energy_end_f`` is the continuous trajectory's
+    value at the day's last valid minute (``MinuteMetric.total_energy``), not a
+    day-end rebase — ``F = FIRST_ENERGY − 0.5·T_d·sigmoid(P)`` with P decayed
+    and loaded minute by minute.
 
     Spec §8 data-missing rule: a day with no load data is *incomplete* — it is
-    flagged via energy_incomplete and its energy_end_f / total_load / total_tss are
-    left None so the day is excluded from the 7-day F rolling and the next-day E
-    recovery recursion, with no 0-substitution. It is re-attempted on later runs
-    until a valid F_d can be produced ("continue after the next valid day").
+    flagged via ``energy_incomplete`` and its ``energy_end_f`` / ``total_load`` /
+    ``total_tss`` are left None so the day is excluded from the rolling chains,
+    with no 0-substitution. It is re-attempted on later runs until a valid F_d
+    can be produced.
     """
     with Session(engine) as session:
         summary = session.exec(
@@ -1634,7 +1913,7 @@ def _finalize_one_day(device_id: int, target_date: date) -> None:
             .where(DailySummary.device_id == device_id)
             .where(DailySummary.summary_date == target_date)
         ).first()
-        if not summary or summary.total_load is not None:
+        if not summary:
             return
 
         minutes = session.exec(
@@ -1645,7 +1924,7 @@ def _finalize_one_day(device_id: int, target_date: date) -> None:
         ).all()
 
         # Incomplete day: no load data → flag it and leave F_d / total_load / total_tss
-        # unset so the day is excluded from the F rolling and the recovery recursion.
+        # unset so the day is excluded from the chains.
         if not minutes:
             summary.energy_incomplete = True
             summary.energy_end_f = None
@@ -1656,22 +1935,19 @@ def _finalize_one_day(device_id: int, target_date: date) -> None:
             session.commit()
             return
 
+        last_ts = minutes[-1].timestamp
+        if (
+            not force
+            and summary.total_load is not None
+            and summary.last_valid_energy_ts == last_ts
+        ):
+            return  # finalized against the current minutes — nothing changed
+
         total_load = sum((m.load_delta for m in minutes), 0.0)
         total_tss = sum((m.tss_delta for m in minutes), 0.0)
 
-        e_d = (
-            summary.energy_start_e
-            if summary.energy_start_e is not None
-            else FIRST_ENERGY
-        )
-        t_d = (
-            summary.body_state_modifier_t
-            if summary.body_state_modifier_t is not None
-            else 1.0
-        )
-        f_d = max(
-            ENERGY_FLOOR, min(ENERGY_CEIL, e_d - 0.5 * t_d * _sigmoid(total_load))
-        )
+        # Continuous energy snapshot at the last valid minute (§4).
+        f_d = max(0.0, min(1.0, minutes[-1].total_energy / 100.0))
 
         past = session.exec(
             select(DailySummary)
@@ -1693,25 +1969,413 @@ def _finalize_one_day(device_id: int, target_date: date) -> None:
         summary.ctl = ctl
         summary.tsb = atl - ctl
         summary.energy_incomplete = False
-        summary.last_valid_energy_ts = minutes[-1].timestamp
+        summary.last_valid_energy_ts = last_ts
+        # Golden-window text refreshed from this day's finalized state (§4).
+        summary.supercomp_time = _supercomp_text(atl, ctl, atl - ctl)
         session.add(summary)
         session.commit()
 
 
 def finalize_daily_summaries(device_id: int) -> int:
-    """Closes all not-yet-finalized days strictly before the device's local today."""
+    """Close and finalize every load day whose boundary has passed.
+
+    A day is *closed* when the current load day (``dayboundary``, wake-anchored)
+    has moved past it — not when the calendar date rolls (§1): between midnight
+    and the user's wake-up the day is still open and keeps accumulating. Days
+    whose minutes changed since the last finalize are re-finalized; when any
+    total changed, the ATL/CTL chain is re-finalized (forced) for all later
+    closed days so the EMAs never inherit a stale total.
+    """
     with Session(engine) as session:
         device = session.exec(select(Device).where(Device.id == device_id)).first()
-        today = _today_local(device)
-        open_days = session.exec(
+        cur_day = resolve_load_day(session, device, datetime.now()).day
+        since = cur_day - timedelta(days=REKEY_LOOKBACK_DAYS)
+        summaries = session.exec(
             select(DailySummary)
             .where(DailySummary.device_id == device_id)
-            .where(DailySummary.summary_date < today)
-            .where(col(DailySummary.total_load).is_(None))
+            .where(col(DailySummary.summary_date) >= since)
+            .where(col(DailySummary.summary_date) < cur_day)
             .order_by(col(DailySummary.summary_date).asc())
         ).all()
+
         count = 0
-        for summary in open_days:
-            _finalize_one_day(device_id, summary.summary_date)
-            count += 1
+        changed_from: date | None = None
+        for s in summaries:
+            day = s.summary_date
+            last_ts = session.exec(
+                select(func.max(MinuteMetric.timestamp))
+                .where(MinuteMetric.device_id == device_id)
+                .where(MinuteMetric.night_date == day)
+            ).first()
+            stale = s.total_load is None or (
+                last_ts is not None and s.last_valid_energy_ts != last_ts
+            )
+            if stale:
+                _finalize_one_day(device_id, day)
+                count += 1
+                if changed_from is None or day < changed_from:
+                    changed_from = day
+
+        # Chain repair: an earlier day's total changed → later days' ATL/CTL/TSB
+        # (and golden-window text) are stale even though their own minutes are not.
+        if changed_from is not None:
+            for s in summaries:
+                if s.summary_date > changed_from:
+                    _finalize_one_day(device_id, s.summary_date, force=True)
         return count
+
+
+# ---------------------------------------------------------------------------
+# Re-key stage (cross-day doc §3: recalculate from the real wake time)
+# ---------------------------------------------------------------------------
+
+
+def rekey_minutes(
+    session: Session,
+    device: Device | None,
+    device_id: int,
+    t0: datetime,
+    t1: datetime,
+) -> tuple[set[date], date]:
+    """Re-key and rebuild every MinuteMetric in ``[t0, t1)`` against the
+    *currently resolved* load-day boundaries.
+
+    When a night's main Sleep record settles (or the user confirms a wake), the
+    minutes processed before that moment were keyed under the provisional
+    boundary (08:00-style fallback / keep-waiting). This rebuilds the range from
+    raw PPI: each minute is deleted and re-inserted under the day the live
+    boundary resolution assigns to it, with the per-day cumulative S1/tss and
+    the continuous energy pressure recomputed. Returns ``(affected_days,
+    prior_day)`` where ``prior_day`` is the day the range's first moment belonged
+    to before the rebuild (its totals gain/lose minutes → re-finalize from there).
+
+    Idempotent: the rebuild is a pure function of the PPI + current records.
+    """
+    # Floor to the minute: deletion and the walk must cover the same whole
+    # minutes (a mid-minute t0 would leave a stale row the rebuild then
+    # re-inserts → unique violation).
+    t0 = t0.replace(second=0, microsecond=0)
+    segments = boundaries_over(session, device, t0, t1)
+    prior_day = segments[0][1].day
+
+    # Seed the continuous pressure trajectory from the last stored minute
+    # before t0 (§4: one trajectory across boundaries, never reset).
+    last_p = session.exec(
+        select(MinuteMetric)
+        .where(MinuteMetric.device_id == device_id)
+        .where(col(MinuteMetric.energy_pressure).isnot(None))
+        .where(col(MinuteMetric.timestamp) < t0)
+        .order_by(col(MinuteMetric.timestamp).desc())
+        .limit(1)
+    ).first()
+    pressure = float(last_p.energy_pressure) if last_p is not None else 0.0
+    prev_ts: datetime | None = last_p.timestamp if last_p is not None else None
+
+    # Delete every row in the range, whatever night_date it currently carries
+    # (the rebuild re-keys them), then re-walk the raw PPI.
+    stale_rows = session.exec(
+        select(MinuteMetric)
+        .where(MinuteMetric.device_id == device_id)
+        .where(col(MinuteMetric.timestamp) >= t0)
+        .where(col(MinuteMetric.timestamp) < t1)
+    ).all()
+    for r in stale_rows:
+        session.delete(r)
+    session.flush()
+
+    # Reference values for every day the range can touch (a superset of the
+    # days that actually have PPI — at most the range's length).
+    last_day = segments[-1][1].day
+    range_days = [
+        prior_day + timedelta(days=i)
+        for i in range((last_day - prior_day).days + 1)
+    ]
+    summaries = session.exec(
+        select(DailySummary)
+        .where(DailySummary.device_id == device_id)
+        .where(col(DailySummary.summary_date).in_(range_days))
+    ).all()
+    summary_by_date = {s.summary_date: s for s in summaries}
+    latest_summary = session.exec(
+        select(DailySummary)
+        .where(DailySummary.device_id == device_id)
+        .where(col(DailySummary.rest_heart_rate_avg).isnot(None))
+        .order_by(col(DailySummary.summary_date).desc())
+        .limit(1)
+    ).first()
+    sleep_by_night: dict[date, float] = {}
+    best_seconds: dict[date, int] = {}
+    for s in session.exec(
+        select(Sleep)
+        .where(Sleep.device_id == device_id)
+        .order_by(col(Sleep.time).asc())
+    ).all():
+        if not s.heart_rate_rest:
+            continue
+        night = s.night_date
+        if s.total_sleep_seconds > best_seconds.get(night, -1):
+            best_seconds[night] = s.total_sleep_seconds
+            sleep_by_night[night] = float(s.heart_rate_rest)
+
+    # Cumulative seed: only the day t0 falls inside can have rows before t0
+    # (every later day's rows start after their boundary, which is >= t0, and
+    # were just deleted — those days re-accumulate from 0).
+    seed_row = session.exec(
+        select(MinuteMetric)
+        .where(MinuteMetric.device_id == device_id)
+        .where(MinuteMetric.night_date == prior_day)
+        .where(col(MinuteMetric.timestamp) < t0)
+        .order_by(col(MinuteMetric.timestamp).desc())
+        .limit(1)
+    ).first()
+
+    is_female = device.is_female if device else False
+    cur_day: date | None = None
+    cur_s1 = seed_row.s1_load if seed_row else 0.0
+    cur_tss = seed_row.tss_load if seed_row else 0.0
+    affected: set[date] = set()
+
+    # Walk the PPI in day-sized slices: a rebuild range can span the whole
+    # lookback window (migration / long-offline backlog), and materializing
+    # weeks of 1 Hz PPI at once would blow memory. Minute buckets are aligned
+    # to the minute, so midnight-aligned slices never split a bucket.
+    slice_start = t0.replace(second=0, microsecond=0)
+    while slice_start < t1:
+        slice_end = min(
+            (slice_start + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ),
+            t1,
+        )
+        ppis = session.exec(
+            select(PPI)
+            .where(PPI.device_id == device_id)
+            .where(col(PPI.time) >= slice_start)
+            .where(col(PPI.time) < slice_end)
+            .order_by(col(PPI.time).asc())
+        ).all()
+        buckets: dict[datetime, list[float]] = {}
+        for p in ppis:
+            if not p.hr:
+                continue
+            buckets.setdefault(
+                p.time.replace(second=0, microsecond=0), []
+            ).append(float(p.hr))
+
+        for minute_start in sorted(buckets):
+            day = day_at(segments, minute_start)
+            affected.add(day)
+            if day != cur_day:
+                # A fresh day re-accumulates from its boundary; only prior_day
+                # carries a pre-t0 cumulative seed.
+                if day == prior_day and seed_row is not None:
+                    cur_s1 = seed_row.s1_load
+                    cur_tss = seed_row.tss_load
+                else:
+                    cur_s1 = 0.0
+                    cur_tss = 0.0
+                cur_day = day
+
+            hrs = buckets[minute_start]
+            avg_hr = sum(hrs) / len(hrs)
+            summary = summary_by_date.get(day)
+            hr_rest = _resolve_hr_rest(day, summary, latest_summary, sleep_by_night)
+            if summary:
+                hr_max = summary.hr_max or DEFAULT_HR_MAX
+                t_d = (
+                    summary.body_state_modifier_t
+                    if summary.body_state_modifier_t is not None
+                    else 1.0
+                )
+            else:
+                _, hr_max = _hr_params(device, [])
+                t_d = 1.0
+
+            dt_s = (
+                (minute_start - prev_ts).total_seconds() if prev_ts is not None else 60.0
+            )
+            metric, cur_s1, cur_tss, pressure = _build_minute_metric(
+                device_id,
+                day,
+                minute_start,
+                avg_hr,
+                is_female,
+                hr_rest,
+                hr_max,
+                t_d,
+                cur_s1,
+                cur_tss,
+                pressure,
+                dt_s,
+            )
+            prev_ts = minute_start
+            session.add(metric)
+        slice_start = slice_end
+
+    session.commit()
+    return affected, prior_day
+
+
+def process_rekey(device_id: int) -> int:
+    """Worker stage: re-key minutes processed under a provisional boundary once
+    the real wake time is known (cross-day doc §3).
+
+    Trigger: a settled main Sleep wake (or manual wake confirmation) newer than
+    the ``REKEY`` watermark — e.g. the device synced the night's summary at 9am
+    for a 5am wake, so the 6am run processed under the 08:00 fallback must move
+    into the new day. Also fires after any sleep-record change or wake
+    confirmation (``dayboundary.request_rekey`` rewinds the watermark). The
+    rebuild range is capped to ``REKEY_LOOKBACK_DAYS`` so a long-offline backlog
+    cannot stall one worker cycle; affected days get their summaries recomputed
+    and their finalize chain (ATL/CTL/TSB + golden-window text) re-run.
+    Returns the number of days recomputed (0 when nothing is pending).
+    """
+    with Session(engine) as session:
+        device = session.exec(select(Device).where(Device.id == device_id)).first()
+        if device is None:
+            return 0
+        wakes = pending_rekey_wakes(session, device_id)
+        if not wakes:
+            return 0
+
+        now = datetime.now()
+        # Floor to the minute so a boundary landing mid-minute does not leave a
+        # half-rebuilt bucket behind (the rebuild deletes whole minutes).
+        t0 = wakes[0].replace(second=0, microsecond=0)
+        t0 = max(t0, now - timedelta(days=REKEY_LOOKBACK_DAYS))
+        t1 = now + timedelta(hours=1)
+
+        affected, prior_day = rekey_minutes(session, device, device_id, t0, t1)
+
+        # Recompute the summaries of every day whose minutes moved, then force
+        # the finalize chain from the earliest affected day onward.
+        recompute_days = sorted(affected | {prior_day})
+        for day in recompute_days:
+            process_daily_summary(device_id, day)
+        cur_day = resolve_load_day(session, device, now).day
+        chain_from = min(recompute_days)
+        if chain_from < cur_day:
+            rows = session.exec(
+                select(DailySummary.summary_date)
+                .where(DailySummary.device_id == device_id)
+                .where(col(DailySummary.summary_date) >= chain_from)
+                .where(col(DailySummary.summary_date) < cur_day)
+                .order_by(col(DailySummary.summary_date).asc())
+            ).all()
+            for day in rows:
+                _finalize_one_day(device_id, day, force=True)
+
+        set_rekey_watermark(session, device_id, wakes[-1])
+        return len(recompute_days)
+
+
+# ---------------------------------------------------------------------------
+# Sport-session stage (cross-day doc §6: complete cross-midnight records)
+# ---------------------------------------------------------------------------
+
+
+def _detect_sessions(rows: list[MinuteMetric]) -> list[SportSession]:
+    """Contiguous runs of exercise minutes (``tss_delta > 0`` — HR above the
+    45%-HRR load threshold) with at most ``SPORT_SESSION_GAP_MIN`` idle minutes
+    between active ones, kept when the run holds at least
+    ``SPORT_SESSION_MIN_MIN`` active minutes. A run crossing midnight (or any
+    load-day boundary) is ONE session — the per-minute deltas already attribute
+    each minute's load to its own day cycle, so nothing is double-counted."""
+    gap = timedelta(minutes=SPORT_SESSION_GAP_MIN)
+    sessions: list[SportSession] = []
+    run: list[MinuteMetric] = []
+    last_active: datetime | None = None
+
+    def flush() -> None:
+        nonlocal run, last_active
+        if len(run) >= SPORT_SESSION_MIN_MIN:
+            sessions.append(
+                SportSession(
+                    device_id=run[0].device_id,
+                    start=run[0].timestamp,
+                    end=run[-1].timestamp + timedelta(minutes=1),
+                    minutes=len(run),
+                    total_load=sum((m.load_delta for m in run), 0.0),
+                    total_tss=sum((m.tss_delta for m in run), 0.0),
+                    peak_hr=max(
+                        (m.heart_rate for m in run if m.heart_rate is not None),
+                        default=None,
+                    ),
+                    updated_at=datetime.now(),
+                )
+            )
+        run = []
+        last_active = None
+
+    for m in rows:
+        if (m.tss_delta or 0.0) <= 0.0:
+            continue
+        if run and last_active is not None and (m.timestamp - last_active) > gap:
+            flush()
+        run.append(m)
+        last_active = m.timestamp
+    flush()
+    return sessions
+
+
+def process_sport_sessions(device_id: int) -> int:
+    """Worker stage: detect exercise sessions from the MinuteMetric load curve
+    (cross-day doc §6). Incremental via the ``SPORT_SESSION`` cursor: when new
+    minutes exist, the recent window (cursor → now, capped) is re-detected and
+    sessions overlapping it are replaced. Sessions are contiguous MinuteMetric
+    spans, so one ride across midnight stays one record. Returns the number of
+    sessions written in the window.
+    """
+    with Session(engine) as session:
+        progress = session.exec(
+            select(Progress)
+            .where(Progress.device_id == device_id)
+            .where(Progress.task == Task.SPORT_SESSION)
+        ).first()
+        max_ts = session.exec(
+            select(func.max(MinuteMetric.timestamp)).where(
+                MinuteMetric.device_id == device_id
+            )
+        ).first()
+        if max_ts is None:
+            return 0
+        cursor = progress.end_time if progress else None
+        if cursor is not None and max_ts <= cursor:
+            return 0
+
+        window_start = (
+            cursor
+            if cursor is not None
+            else max_ts - timedelta(days=SPORT_SESSION_WINDOW_DAYS)
+        )
+        window_start = max(window_start, max_ts - timedelta(days=30))
+        window_end = max_ts + timedelta(minutes=1)
+
+        rows = session.exec(
+            select(MinuteMetric)
+            .where(MinuteMetric.device_id == device_id)
+            .where(col(MinuteMetric.timestamp) >= window_start)
+            .where(col(MinuteMetric.timestamp) < window_end)
+            .order_by(col(MinuteMetric.timestamp).asc())
+        ).all()
+        detected = _detect_sessions(rows)
+
+        # Replace sessions overlapping the re-detected window; keep older ones.
+        old = session.exec(
+            select(SportSession)
+            .where(SportSession.device_id == device_id)
+            .where(col(SportSession.start) >= window_start)
+            .where(col(SportSession.start) < window_end)
+        ).all()
+        for s in old:
+            session.delete(s)
+        session.flush()
+        for s in detected:
+            session.add(s)
+
+        if progress is None:
+            progress = Progress(device_id=device_id, task=Task.SPORT_SESSION)
+        progress.end_time = max_ts
+        session.add(progress)
+        session.commit()
+        return len(detected)

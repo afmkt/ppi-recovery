@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query
@@ -7,10 +8,14 @@ from pydantic import BaseModel
 from sqlalchemy.dialects.sqlite import insert
 from sqlmodel import Session, col, select
 
+from newboom.config import CLOCK_SKEW_TOLERANCE_S
 from newboom.database import get_session, run_write
-from newboom.model import PPI, ActivityState, Device, Sleep
+from newboom.dayboundary import request_rekey
+from newboom.model import PPI, ActivityState, Device, Progress, Sleep, Task
 from newboom.schema import ApiResponse
 from newboom.storage import list_uploaded_files, load_data_from_file, save_data_to_file
+
+logger = logging.getLogger("newboom.upload")
 
 
 def midnight_days_ago(days: int) -> datetime:
@@ -18,6 +23,55 @@ def midnight_days_ago(days: int) -> datetime:
     now = datetime.now()
     days_ago = now - timedelta(days=days)
     return days_ago.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def clock_skew_guard(session: Session, device_id: int, times: list[datetime]) -> None:
+    """Cross-day doc §7: 「用户跨时区旅行、修改手机时间，不能造成数据重复、丢失或
+    重复重置」+ late-sync recovery.
+
+    Two cases, one mechanism — roll the ``MINUTE_METRIC`` cursor back so the
+    re-covered range is reprocessed (the per-minute stage upserts by timestamp,
+    so reprocessing neither duplicates nor loses rows):
+
+    * **Clock jump backwards** (incoming PPI older than the device's newest PPI
+      by more than ``CLOCK_SKEW_TOLERANCE_S``): without the rollback the cursor
+      (``PPI.time > end_time``) would silently skip the re-covered data until
+      the clock climbs back past it — data loss.
+    * **Late sync** (device offline for days, then a burst of older data): the
+      same rollback reprocesses the whole arrived range by actual event time,
+      and the re-key/finalize stages rebuild the affected days' summaries.
+
+    The guard compares against the newest stored PPI *before* this batch's rows
+    are inserted, and only ever moves the cursor backwards.
+    """
+    if not times:
+        return
+    min_t = min(times)
+    latest = session.exec(
+        select(PPI.time)
+        .where(PPI.device_id == device_id)
+        .order_by(col(PPI.time).desc())
+        .limit(1)
+    ).first()
+    if latest is None or min_t >= latest - timedelta(seconds=CLOCK_SKEW_TOLERANCE_S):
+        return
+    logger.warning(
+        "clock skew / late sync for device %s: incoming PPI from %s is older than "
+        "stored newest %s; rolling the MinuteMetric cursor back to reprocess",
+        device_id,
+        min_t,
+        latest,
+    )
+    progress = session.exec(
+        select(Progress)
+        .where(Progress.device_id == device_id)
+        .where(Progress.task == Task.MINUTE_METRIC)
+    ).first()
+    if progress is not None and (
+        progress.end_time is None or min_t - timedelta(seconds=1) < progress.end_time
+    ):
+        progress.end_time = min_t - timedelta(seconds=1)
+        session.add(progress)
 
 
 router = APIRouter()
@@ -124,6 +178,9 @@ async def upload_ppi(
         s.flush()  # assign device.id for the upserts below
         assert device.id is not None
         device_id = device.id
+        clock_skew_guard(
+            s, device_id, [datetime.strptime(row.time, "%Y-%m-%d %H:%M:%S") for row in ppi_data.datas]
+        )
         for row in ppi_data.datas:
             local_time = datetime.strptime(row.time, "%Y-%m-%d %H:%M:%S")
             stmt = (
@@ -292,6 +349,10 @@ async def upload_sleep(
             )
             s.execute(stmt)
         s.commit()
+        # Cross-day doc §3: a newly settled / corrected main sleep means the
+        # minutes keyed under the provisional boundary must be re-keyed from the
+        # real wake time — rewind the re-key watermark for the worker stage.
+        request_rekey(s, device_id)
 
         return device_id
 

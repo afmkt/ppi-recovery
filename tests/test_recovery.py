@@ -241,9 +241,14 @@ def _seed_device(mac: str, **kw) -> int:
 
 
 def _seed_sleep(session: Session, device_id: int, night: date, sleep_h: float) -> None:
-    """One Sleep record settling at 07:00 the morning after ``night``:
-    bedtime = 07:00 − sleep_h, total sleep = sleep_h."""
-    settle = datetime(night.year, night.month, night.day, 7, 0) + timedelta(days=1)
+    """One Sleep record settling at 07:00 **on** ``night`` (the wake date):
+    bedtime = 07:00 − sleep_h the previous evening, total sleep = sleep_h.
+
+    Night attribution is the **final wake-up date** (cross-day doc §5): the
+    record wakes at ``night`` 07:00, so ``Sleep.night_date == night`` — the
+    night keyed to *night* is the sleep that waked on *night* (bed the evening
+    before), which is also the night whose wake opens load day *night* (§2)."""
+    settle = datetime(night.year, night.month, night.day, 7, 0)
     total = int(sleep_h * 3600)
     session.add(
         Sleep(
@@ -269,8 +274,9 @@ def _seed_windows(
 ) -> None:
     """1-min-step windows whose central minutes tile [bedtime, waketime):
     window i starts 2 min before bed + i minutes, so its central minute is
-    [bed + i min, bed + i + 1 min)."""
-    bed = datetime(night.year, night.month, night.day, 23, 0)
+    [bed + i min, bed + i + 1 min). Bed is 23:00 the evening *before* ``night``
+    (the night keyed to ``night`` wakes on ``night``, cross-day doc §5)."""
+    bed = datetime(night.year, night.month, night.day, 23, 0) - timedelta(days=1)
     for i, st in enumerate(states):
         ws = bed - timedelta(minutes=2) + timedelta(minutes=i)
         we = ws + timedelta(minutes=5)
@@ -298,7 +304,7 @@ def _seed_windows(
 
 def _seed_ppi(session: Session, device_id: int, night: date, hr: int = 55) -> None:
     """Sleep-activity PPI spread over the night → mean sleep HR = hr."""
-    bed = datetime(night.year, night.month, night.day, 23, 0)
+    bed = datetime(night.year, night.month, night.day, 23, 0) - timedelta(days=1)
     for k in range(60):
         session.add(
             PPI(
@@ -751,8 +757,8 @@ def test_recovery_status_endpoint():
 
 def test_recovery_status_sleep_start():
     """sleepStart = the night's bedtime off its main Sleep record, not the
-    recording start (recordStart). _seed_sleep settles at D+1 07:00 with an 8h
-    onset → bedtime D 23:00."""
+    recording start (recordStart). _seed_sleep settles at 07:00 **on** D (the
+    wake date, cross-day doc §5) with an 8h onset → bedtime D−1 23:00."""
     did = _seed_device("RC:00:00:00:00:15")
     night = datetime.now().date() - timedelta(days=1)
     with Session(engine) as s:
@@ -763,7 +769,7 @@ def test_recovery_status_sleep_start():
     r = client.get("/devices/RC:00:00:00:00:15/recovery_status")
     assert r.status_code == 200
     data = r.json()["data"]
-    assert data["sleepStart"] == f"{night.isoformat()} 23:00:00"
+    assert data["sleepStart"] == f"{(night - timedelta(days=1)).isoformat()} 23:00:00"
 
 
 def test_recovery_status_sleep_start_null_without_sleep_record():

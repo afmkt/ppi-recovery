@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import IntEnum, StrEnum
 from typing import Optional
 
@@ -11,8 +11,6 @@ from sqlmodel import (
     UniqueConstraint,
 )
 from sqlmodel.main import NaiveDatetime
-
-from newboom.config import night_key
 
 
 class Device(SQLModel, table=True):
@@ -34,6 +32,12 @@ class Device(SQLModel, table=True):
         description="User-set sleep need Tneed in hours (recovery doc §6.1); "
         "None falls back to DEFAULT_SLEEP_TARGET_H (8h)",
     )
+    fallback_wake_hour: int | None = Field(
+        default=None,
+        description="Device-local hour (0-23) of the user-set backup load-day "
+        "boundary for long-term night-shift users (cross-day doc §3); None falls "
+        "back to config.NIGHT_START_HOUR (08:00)",
+    )
     ppi: Mapped[list["PPI"]] = Relationship(back_populates="device")
     sleep: Mapped[list["Sleep"]] = Relationship(back_populates="device")
     window_metrics: Mapped[list["WindowMetric"]] = Relationship(back_populates="device")
@@ -44,6 +48,10 @@ class Device(SQLModel, table=True):
     daily_summary: Mapped[list["DailySummary"]] = Relationship(back_populates="device")
     minute_metrics: Mapped[list["MinuteMetric"]] = Relationship(back_populates="device")
     hourly_status: Mapped[list["HourlyStatus"]] = Relationship(back_populates="device")
+    wake_confirmations: Mapped[list["WakeConfirmation"]] = Relationship(
+        back_populates="device"
+    )
+    sport_sessions: Mapped[list["SportSession"]] = Relationship(back_populates="device")
     coach_conversations: Mapped[list["Conversation"]] = Relationship(
         back_populates="device"
     )
@@ -112,7 +120,22 @@ class Sleep(SQLModel, table=True):
 
     @property
     def night_date(self) -> date:
-        return night_key(self.time)
+        """The date this sleep is attributed to: its **final wake-up date**
+        (cross-day doc §5 「睡眠数据归属于最终起床的日期」).
+
+        ``time`` is the settle moment (lands at wake-up); wake = ``time −
+        awake_time``. Attributing to the wake date (not the settle-moment
+        ``night_key`` fold) makes attribution independent of the 08:00 fallback
+        hour: a 23:00→05:00 sleep and a 23:00→10:00 sleep both key to their own
+        wake day, and the load day they open starts at that wake (§2).
+        """
+        wake = self.time - timedelta(seconds=self.awake_time)
+        return wake.date()
+
+    @property
+    def wake_time(self) -> datetime:
+        """The final wake-up moment: ``time − awake_time`` (boom §3.2)."""
+        return self.time - timedelta(seconds=self.awake_time)
 
     @property
     def total_sleep_seconds(self) -> int:
@@ -139,6 +162,14 @@ class Task(StrEnum):
     WINDOW_METRIC = "WindowMetric"
     MINUTE_METRIC = "MinuteMetric"
     DAILY_SUMMARY = "DailySummary"
+    # Watermark for the load-day re-key stage: ``end_time`` holds the newest
+    # main-sleep wake (or manual wake confirmation) whose affected minutes have
+    # already been re-keyed. A newer settled wake / confirmation triggers a
+    # rebuild of the minutes processed under the old (provisional) boundary.
+    REKEY = "Rekey"
+    # Watermark for the sport-session detection stage (newest MinuteMetric ts
+    # scanned into sessions).
+    SPORT_SESSION = "SportSession"
 
 
 class Progress(SQLModel, table=True):
@@ -150,6 +181,55 @@ class Progress(SQLModel, table=True):
         default=None, description="Tracks up to where window metrics were computed"
     )
     __table_args__ = (UniqueConstraint("device_id", "task", name="uix_device_task"),)
+
+
+class WakeConfirmation(SQLModel, table=True):
+    """A user-confirmed wake-up time for a night (cross-day doc §3).
+
+    When the device cannot determine the wake time (all-nighter, device off /
+    disconnected, sleep-detection failure), the user may confirm the actual
+    wake-up time manually; the load day then re-accumulates from that moment
+    instead of the 08:00 fallback. If an accurate ``Sleep`` record for the same
+    night arrives later, the real record wins (``dayboundary`` resolution) and
+    the affected minutes are re-keyed. ``wake_time`` is the confirmed wake
+    moment; ``confirmed_at`` is when the user confirmed it.
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
+    device_id: int = Field(foreign_key="device.id", index=True)
+    device: Device = Relationship(back_populates="wake_confirmations")
+    wake_time: NaiveDatetime = Field(index=True, description="Confirmed wake moment")
+    note: str | None = Field(default=None, description="Optional user note")
+    confirmed_at: NaiveDatetime = Field(default_factory=datetime.now)
+    __table_args__ = (
+        UniqueConstraint("device_id", "wake_time", name="uix_device_wake_time"),
+    )
+
+
+class SportSession(SQLModel, table=True):
+    """One continuous exercise session (cross-day doc §6).
+
+    Detected from contiguous ``MinuteMetric`` exercise minutes (``tss_delta >
+    0``) with a small idle-gap tolerance; a session that crosses midnight (or
+    the load-day boundary) stays ONE record — the per-minute load deltas already
+    attribute each minute's load to its own day cycle, so nothing is double-
+    counted or lost when the session spans a boundary. Provisional detector
+    (config.SPORT_SESSION_*); a product spec may refine the thresholds.
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
+    device_id: int = Field(foreign_key="device.id", index=True)
+    device: Device = Relationship(back_populates="sport_sessions")
+    start: NaiveDatetime = Field(index=True, description="Session start minute")
+    end: NaiveDatetime = Field(description="Session end (last active minute + 1min)")
+    minutes: int = Field(default=0, description="Active (exercise) minutes")
+    total_load: float = Field(default=0.0, description="Σ load_delta over the session")
+    total_tss: float = Field(default=0.0, description="Σ tss_delta over the session")
+    peak_hr: float | None = Field(default=None, description="Max minute HR")
+    updated_at: NaiveDatetime = Field(default_factory=datetime.now)
+    __table_args__ = (
+        UniqueConstraint("device_id", "start", name="uix_device_sport_start"),
+    )
 
 
 class WindowState(StrEnum):
@@ -311,7 +391,11 @@ class DailySummary(SQLModel, table=True):
     )
     base_score: int | None = Field(50, description="Base score before adjustments")
     sleep_score: int | None = Field(
-        50, description="Sleep duration/onset score component"
+        None,
+        description="Sleep duration/onset score component; None = unscored — a "
+        "night with no settled Sleep record gets no sleep score (cross-day doc "
+        "§5). The old default of 50 silently fabricated a score for data-less "
+        "nights (SQLModel applies the column default when None is stored).",
     )
     is_temporary_algorithm: bool = Field(
         default=True, description="True if using first-7-days fallback rule"
@@ -483,6 +567,14 @@ class MinuteMetric(SQLModel, table=True):
     tss_delta: float = Field(default=0.0, description="This minute's tss increment")
     total_energy: int = Field(
         default=100, description="Product-facing energy score (0-100)"
+    )
+    energy_pressure: float | None = Field(
+        default=None,
+        description="Continuous load-pressure state P(t) behind ``total_energy`` "
+        "(cross-day doc §4: energy is computed continuously, never reset at a day "
+        "boundary). P evolves per minute as P ← P·exp(−Δt/τ) + load_delta and is "
+        "seeded from the previous stored minute, so the trajectory runs through "
+        "day boundaries. NULL on rows written before the column existed.",
     )
     # --- Additional Load Page Requirements ---
     heart_rate_zone: int | None = Field(default=0, description="HR Zone 0 to 5")

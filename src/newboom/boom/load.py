@@ -10,6 +10,7 @@ from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from newboom.boom.schemas import BoomResponse, DatePoint, StaleFields, TimePoint
+from newboom.boom.nights import night_record, record_bounds
 from newboom.boom.staleness import current_resting_hr, locf, mark_stale
 from newboom.config import (
     DEFAULT_HR_MAX,
@@ -19,7 +20,8 @@ from newboom.config import (
     STALE_WINDOW_DAYS,
 )
 from newboom.database import get_session
-from newboom.model import PPI, DailySummary, Device, MinuteMetric, Sleep
+from newboom.dayboundary import resolve_request_day
+from newboom.model import PPI, DailySummary, Device, MinuteMetric
 
 router = APIRouter(tags=["负荷"])
 
@@ -86,6 +88,17 @@ def _parse_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
 
 
+def _resolve_range(start_date: str | None, end_date: str | None) -> tuple[date, date]:
+    """Optional date-range params → ``(start, end)``: missing end = today,
+    missing start = end − 6 days (the v1.0 default 7-day window), swapped if
+    reversed."""
+    end = _parse_date(end_date) if end_date else datetime.now().date()
+    start = _parse_date(start_date) if start_date else end - timedelta(days=6)
+    if end < start:
+        start, end = end, start
+    return start, end
+
+
 def _hr_rest(summary: DailySummary) -> float:
     """Resting HR for the load math: today's value, else the 7-day baseline,
     else the fixed default (spec §7 "取过去7天静息心率基线")."""
@@ -109,26 +122,15 @@ def _baseline_hr(summary: DailySummary) -> float:
 def _sleep_window(
     session: Session, device_id: int, day: date
 ) -> tuple[datetime, datetime] | None:
-    """``[bedtime, waketime]`` for the night of ``day`` (mirrors sleep §3.2);
-    ``None`` when there is no ``Sleep`` record. A night can hold several
-    records (a main overnight plus a nap that folds into the same date), so the
-    longest-sleep one is used — not the latest, which a nap would shadow."""
-    night_start = datetime(day.year, day.month, day.day, NIGHT_START_HOUR)
-    night_end = night_start + timedelta(days=1)
-    rows = session.exec(
-        select(Sleep)
-        .where(Sleep.device_id == device_id)
-        .where(col(Sleep.time) >= night_start)
-        .where(col(Sleep.time) < night_end)
-        .order_by(col(Sleep.time).asc())
-    ).all()
-    if not rows:
+    """``[bedtime, waketime]`` for the night attributed to ``day`` — the main
+    settled ``Sleep`` record whose **wake** falls on that date (cross-day doc
+    §5 attribution; naps and degenerate records excluded, see
+    :mod:`newboom.boom.nights`). ``None`` when the night has no settled record.
+    """
+    rec = night_record(session, device_id, day)
+    if rec is None:
         return None
-    rec = max(rows, key=lambda r: r.total_sleep_seconds)
-    return (
-        rec.time - timedelta(seconds=rec.sleep_onset_time),
-        rec.time - timedelta(seconds=rec.awake_time),
-    )
+    return record_bounds(rec)
 
 
 def _minutes(session: Session, device_id: int, day: date) -> list[MinuteMetric]:
@@ -370,24 +372,31 @@ async def get_load_status(
     A missing device / day yields a zeroed payload with ``asOf=None`` /
     ``stale=True``; with a summary, ``asOf`` is the day and ``stale`` True when
     older than ``STALE_WINDOW_DAYS`` (device-local).
+
+    Day resolution (cross-day doc §1/§7): with no ``date``, the page serves the
+    **current load day** (wake-anchored — at 00:30 that is still yesterday, so
+    the page keeps showing the accumulating day instead of an empty calendar
+    today); an explicit ``date`` equal to the calendar today inside the pre-wake
+    window is clamped to the current load day too, keeping home and detail on
+    the same day. ``asOf`` always reports the day actually served.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=LoadStatusData(asOf=None, stale=True))
 
-    if date:
-        day = _parse_date(date)
-    else:
+    day = resolve_request_day(session, device, date)
+    data = _load_status_data(session, device, day)
+    if data is None:
+        # No summary for the resolved day (stale device / gap): fall back to the
+        # device's latest summary day so the card still marks its real age.
         latest = session.exec(
             select(DailySummary)
             .where(DailySummary.device_id == device.id)
             .order_by(col(DailySummary.summary_date).desc())
         ).first()
-        if latest is None:
-            return BoomResponse(code=0, data=LoadStatusData(asOf=None, stale=True))
-        day = latest.summary_date
-
-    data = _load_status_data(session, device, day)
+        if latest is not None and latest.summary_date != day:
+            day = latest.summary_date
+            data = _load_status_data(session, device, day)
     if data is None:
         return BoomResponse(code=0, data=LoadStatusData(asOf=None, stale=True))
     as_of, stale = mark_stale(day, device=device)
@@ -453,25 +462,22 @@ def _sport_trend(
 )
 async def get_load_trend(
     address: str,
-    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
-    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    startDate: str | None = Query(None, description="开始日期 YYYY-MM-DD，默认结束日期前7天"),
+    endDate: str | None = Query(None, description="结束日期 YYYY-MM-DD，默认今天"),
     session: Session = Depends(get_session),
 ) -> BoomResponse[list[DatePoint]]:
     """5.2 获取负荷趋势数据（value = 当日 totalLoad）.
 
-    Per-day total load over ``[startDate, endDate]``; a day without a finalized
-    ``total_load`` is carried from the last real value across a gap <=
-    ``STALE_WINDOW_DAYS`` (marked ``carried``), else omitted. A missing device
-    yields ``[]``.
+    Per-day total load over ``[startDate, endDate]`` (default: the 7 days up to
+    today); a day without a finalized ``total_load`` is carried from the last
+    real value across a gap <= ``STALE_WINDOW_DAYS`` (marked ``carried``), else
+    omitted. A missing device yields ``[]``.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=[])
 
-    start = _parse_date(startDate)
-    end = _parse_date(endDate)
-    if end < start:
-        start, end = end, start
+    start, end = _resolve_range(startDate, endDate)
     return BoomResponse(
         code=0,
         data=_load_trend(
@@ -485,25 +491,22 @@ async def get_load_trend(
 )
 async def get_sport_load(
     address: str,
-    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
-    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    startDate: str | None = Query(None, description="开始日期 YYYY-MM-DD，默认结束日期前7天"),
+    endDate: str | None = Query(None, description="结束日期 YYYY-MM-DD，默认今天"),
     session: Session = Depends(get_session),
 ) -> BoomResponse[list[DatePoint]]:
     """5.3 获取运动负荷数据（value = 运动 tss）.
 
-    Per-day sport load (``total_tss``) over ``[startDate, endDate]``; a day
-    without a finalized value is carried from the last real value across a gap
-    <= ``STALE_WINDOW_DAYS`` (marked ``carried``), else omitted. A missing
-    device yields ``[]``.
+    Per-day sport load (``total_tss``) over ``[startDate, endDate]`` (default:
+    the 7 days up to today); a day without a finalized value is carried from
+    the last real value across a gap <= ``STALE_WINDOW_DAYS`` (marked
+    ``carried``), else omitted. A missing device yields ``[]``.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=[])
 
-    start = _parse_date(startDate)
-    end = _parse_date(endDate)
-    if end < start:
-        start, end = end, start
+    start, end = _resolve_range(startDate, endDate)
     return BoomResponse(
         code=0,
         data=_sport_trend(

@@ -15,11 +15,18 @@
   醒来后上传）。依据：`docs/new-interface-1.md` §2 —— 「`time`：事件结算
   时刻（设备时钟）」「`sleepOnsetTime`：入睡时刻，距 `time` 的秒数」
   「`awakeTime`：醒来时刻，距 `time` 的秒数」。
-- 夜次键 D：结算时刻的 `night_key`（08:00 日界，`NIGHT_START_HOUR=8`），
-  与恢复评分阶段写 `DailySummary` 行所用键一致。设备日界 08:00 有实测
-  佐证：`tools/detect_counter_resets.py` 在活体数据上检出 PPI
+- 夜次键 D：**最终起床日期**（`Sleep.night_date` = wake-date，cross-day-update.docx §5
+  「睡眠数据归属于最终起床的日期」）。与恢复评分阶段写 `DailySummary` 行所用键一致，
+  也与负荷日（load day）标签一致：以 D 日清晨起床结束的那段睡眠归属 D，其起床时刻
+  同时开启负荷日 D（§2）。候选记录仍按结算窗口匹配（wake ≤ settle，窗口
+  `[D 00:00, D+2 00:00)`），但键为起床日而非结算时刻的 08:00 折叠。
+- 08:00（`NIGHT_START_HOUR`）仍是**备用**负荷日界（§3：无法判断起床时间时按 08:00
+  重新累计；夜班用户可经 `Device.fallback_wake_hour` 自设），并有实测佐证：
+  `tools/detect_counter_resets.py` 在活体数据上检出 PPI
   steps/calorie 累计值每个设备日仅翻转一次，翻转时刻 08:00（2026-12-23，
-  steps 14079→0，calorie 1408→0），且午夜不翻转。
+  steps 14079→0，calorie 1408→0），且午夜不翻转。设备日计数器窗口仍按 08:00
+  固件日界读取（见 `boom/load.py` steps/calories 注释）；负荷日的真实分界则由
+  `newboom/dayboundary.py` 按起床时间动态解析（wake → 手动确认 → 08:00 备用）。
 
 **两个 API 的默认目标 = 最新已结算夜次**（最近一条有效 `Sleep` 记录所在
 夜次），`date=` 参数按夜次键选择。`sleep_status` 与 `recovery_status`
@@ -89,7 +96,9 @@
 | `avgRecoverySleepPercentage` | 近 7 个已结算夜次 [N−6, N] | 上述占比的均值，与 `suggestedSleepDuration` 同一夜次窗 | boom.v1.0.docx §3.1「恢复性睡眠平均占比」 |
 | `avgRecoverySleepDuration` | 近 7 个已结算夜次 [N−6, N] | 上述时长的均值 | boom.v1.0.docx §3.1「恢复性睡眠平均时长」 |
 
-`sleep_status` 不返回 `asOf`/`stale`（载荷为纯 `BaseModel`）。
+`sleep_status` 返回 `asOf`/`stale`（cross-day-update.docx §5「新的睡眠报告生成之前，
+保留上一次的睡眠报告，并注明日期」：`asOf` = 报告夜次键日期；载荷另含 `sleepStatus`
+区分 settled / in_progress / all_nighter / no_data / incomplete，不得统一当作没睡）。
 
 ## 3. 跨 API 同期对应关系
 

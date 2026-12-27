@@ -3,20 +3,66 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 # ---------------------------------------------------------------------------
-# Night boundary
+# Night boundary / load-day boundary
 #
-# A "night" is a bucket keyed to one local date so that a single night whose
-# windows straddle midnight maps to exactly one row instead of two. The default
-# (8) folds the early-morning tail (00:00–07:59) of a night back onto the date
-# the night started in, so a 23:00–07:30 sleep is one row keyed to its start
-# date rather than split across two. Tunable: set it to the population's latest
-# typical wake hour +1. Reprocess existing data after changing it:
-# WindowMetric.night_date / Sleep.night_date / DailySummary.summary_date re-key.
+# NIGHT_START_HOUR (8) is the *fallback* load-day boundary (docs/cross-day-update
+# .docx §3): when the user's wake time is unknown (all-nighter, device off /
+# disconnected, sleep detection failed), the day re-accumulates at 08:00. It is
+# also the settle-window anchor for matching Sleep records to nights.
+#
+# The *primary* boundary is dynamic: the actual wake-up time of the night's main
+# sleep (docs §2). A load day runs [wake_D, wake_{D+1}); midnight only rolls the
+# calendar label (§1). Resolution lives in :mod:`newboom.dayboundary`. Nightly
+# WindowMetric buckets still key by the fixed 08:00 fold (``night_key``) — read
+# surfaces select windows by [bed, wake] overlap instead, so the fold only affects
+# nightly smoothing groups, never a served curve.
 #
 # Per-device timezone offset (e.g. "08:00") lives on Device.tz; it is not a
 # global because different devices may report local time in different zones.
+# A night-shift user may override the fallback hour per device
+# (Device.fallback_wake_hour, docs §3).
 # ---------------------------------------------------------------------------
 NIGHT_START_HOUR = 8
+
+# --- Dynamic load-day boundary (docs/cross-day-update.docx) ----------------
+
+# A settled Sleep record only anchors a load-day boundary / night report when it
+# is a *main* sleep: at least this much total sleep. Shorter settled records are
+# naps (午睡/补觉, docs §5): recorded separately, never a reset point (§2).
+MAIN_SLEEP_MIN_SECONDS = 2 * 3600
+
+# "Still asleep at 08:00 → keep waiting for wake-up" (docs §2): the fallback does
+# not fire while the most recent PPI (within this recency) reports a sleep
+# activity state. Stale PPI (device disconnected) means "unknown" → fallback.
+STILL_ASLEEP_RECENCY_S = 30 * 60
+
+# Cap on the keep-waiting exception: a night that passes without a settled main
+# record resets at the fallback hour anyway, so multi-day unrecognized-sleep
+# streaks still re-accumulate daily at 08:00 (docs §3), even if PPI keeps
+# reporting sleep states.
+STILL_ASLEEP_MAX_WAIT_H = 30.0
+
+# --- Sport-session detection (docs §6, provisional until a product spec) ----
+# A session is a run of exercise minutes (MinuteMetric.tss_delta > 0 — HR above
+# the 45%-HRR load threshold) with at most this many idle minutes between them,
+# as long as the whole run lasts at least this many minutes. Sessions are
+# contiguous MinuteMetric spans, so one crossing midnight stays one record.
+SPORT_SESSION_GAP_MIN = 3
+SPORT_SESSION_MIN_MIN = 10
+
+# Late-backfill / clock-skew tolerance: incoming PPI older than the device's
+# newest PPI by more than this is a clock jump (docs §7); the minute-metric
+# cursor is rolled back so the re-covered range is reprocessed idempotently.
+CLOCK_SKEW_TOLERANCE_S = 10 * 60
+
+# Lookback caps for the re-key / late-data / finalize passes (days). A re-key
+# rebuild or a late-sync summary backfill never scans further back than this,
+# so a long-offline backlog cannot stall one worker cycle; older history keeps
+# its existing keying until an offline reprocess touches it.
+REKEY_LOOKBACK_DAYS = 35
+
+# Rolling window the sport-session stage re-detects when new minutes exist.
+SPORT_SESSION_WINDOW_DAYS = 7
 
 
 def night_key(dt: datetime, night_start_hour: int = NIGHT_START_HOUR) -> date:

@@ -12,6 +12,7 @@ from newboom.boom.schemas import BoomResponse, DatePoint, StaleFields, TimePoint
 from newboom.boom.staleness import locf, mark_stale
 from newboom.config import FIRST_ENERGY, STALE_WINDOW_DAYS
 from newboom.database import get_session
+from newboom.dayboundary import resolve_request_day
 from newboom.model import DailySummary, Device, MinuteMetric
 
 router = APIRouter(tags=["储能"])
@@ -26,6 +27,11 @@ class EnergyStatusData(StaleFields):
     energyProgress: int = Field(default=0, description="储能进度百分比 0-100")
     totalCharge: int = Field(default=0, description="总充能值")
     totalConsume: int = Field(default=0, description="总耗能值")
+    energyIncomplete: bool = Field(
+        default=False,
+        description="True 当该日数据缺失、储能值无法完成计算（cross-day doc §7："
+        "数据缺失与实际数值为 0 必须区分；此标记而非以 0 代替）",
+    )
     energyChartData: list[TimePoint] = Field(
         default_factory=list, description="当日能量曲线数据"
     )
@@ -80,24 +86,32 @@ async def get_energy_status(
     ``totalEnergy`` / ``energyProgress`` is the day-end remaining energy
     ``F_d`` (``energy_end_f``); an incomplete day (``F_d`` not finalized)
     retains the last valid minute energy (spec §8 "保留最近一次有效
-    totalEnergy"). ``totalCharge`` / ``totalConsume`` come from
-    :func:`_charge_consume`; ``energyChartData`` is the day's per-minute
-    energy curve. A missing device / day yields a zeroed payload with
-    ``asOf=None`` / ``stale=True``. With a summary, ``asOf`` is its
-    ``summary_date`` and ``stale`` True when older than ``STALE_WINDOW_DAYS``.
+    totalEnergy") and is flagged ``energyIncomplete`` (cross-day doc §7:
+    missing data is marked, never shown as a real 0). ``totalCharge`` /
+    ``totalConsume`` come from :func:`_charge_consume`; ``energyChartData`` is
+    the day's per-minute energy curve — one continuous trajectory across day
+    boundaries (cross-day doc §4: no nightly rebase). A missing device / day
+    yields a zeroed payload with ``asOf=None`` / ``stale=True``. With a
+    summary, ``asOf`` is its ``summary_date`` and ``stale`` True when older
+    than ``STALE_WINDOW_DAYS``.
+
+    Day resolution follows the load-day rule (cross-day doc §1/§7, see
+    :func:`newboom.dayboundary.resolve_request_day`): no ``date`` serves the
+    current load day; an explicit calendar-today inside the pre-wake window is
+    clamped to it.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=EnergyStatusData(asOf=None, stale=True))
 
-    if date:
-        target = _parse_date(date)
-        summary = session.exec(
-            select(DailySummary)
-            .where(DailySummary.device_id == device.id)
-            .where(DailySummary.summary_date == target)
-        ).first()
-    else:
+    target = resolve_request_day(session, device, date)
+    summary = session.exec(
+        select(DailySummary)
+        .where(DailySummary.device_id == device.id)
+        .where(DailySummary.summary_date == target)
+    ).first()
+    if summary is None:
+        # Fall back to the latest summary day so a stale device still marks age.
         summary = session.exec(
             select(DailySummary)
             .where(DailySummary.device_id == device.id)
@@ -124,6 +138,7 @@ async def get_energy_status(
             energyProgress=total_energy,
             totalCharge=charge,
             totalConsume=consume,
+            energyIncomplete=bool(summary.energy_incomplete),
             energyChartData=chart,
             asOf=as_of,
             stale=stale,
@@ -167,23 +182,55 @@ def _energy_trend(
 )
 async def get_energy_trend(
     address: str,
-    startDate: str = Query(..., description="开始日期 YYYY-MM-DD"),
-    endDate: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    startDate: str | None = Query(None, description="开始日期 YYYY-MM-DD，与 endDate 均不传时默认滚动近24小时"),
+    endDate: str | None = Query(None, description="结束日期 YYYY-MM-DD"),
     session: Session = Depends(get_session),
 ) -> BoomResponse[list[DatePoint]]:
     """4.2 获取身体储能趋势数据.
 
-    Per-day body energy value (``F_d`` = ``energy_end_f``, 0-100) over
-    ``[startDate, endDate]``; a day without a finalized energy is carried from
-    the last real value across a gap <= ``STALE_WINDOW_DAYS`` (marked
-    ``carried``), else omitted. A missing device yields ``[]``.
+    Two modes (cross-day doc §4: 「趋势图默认展示从当前时间往前推24小时的数据，
+    同时支持用户按日期查看历史数据」):
+
+    * **Rolling window** (no ``startDate``/``endDate``): hourly ``total_energy``
+      means over ``[now − 24h, now]`` as intraday points (``ts`` =
+      ``YYYY-MM-DDTHH:00``) — the continuous energy trajectory, never reset.
+    * **Date range** (explicit dates): per-day body energy ``F_d``
+      (``energy_end_f``, 0-100); a day without a finalized energy is carried
+      from the last real value across a gap <= ``STALE_WINDOW_DAYS`` (marked
+      ``carried``), else omitted.
+
+    A missing device yields ``[]``.
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
         return BoomResponse(code=0, data=[])
 
-    start = _parse_date(startDate)
-    end = _parse_date(endDate)
+    if startDate is None and endDate is None:
+        now = datetime.now()
+        start = now - timedelta(hours=24)
+        rows = session.exec(
+            select(MinuteMetric)
+            .where(MinuteMetric.device_id == device.id if device.id else -1)
+            .where(col(MinuteMetric.timestamp) >= start)
+            .where(col(MinuteMetric.timestamp) <= now)
+            .order_by(col(MinuteMetric.timestamp).asc())
+        ).all()
+        by_hour: dict[datetime, list[int]] = {}
+        for m in rows:
+            hour = m.timestamp.replace(minute=0, second=0, microsecond=0)
+            by_hour.setdefault(hour, []).append(m.total_energy)
+        points = [
+            DatePoint(
+                date=hour.date().isoformat(),
+                ts=hour.strftime("%Y-%m-%dT%H:00"),
+                value=round(sum(vals) / len(vals)),
+            )
+            for hour, vals in sorted(by_hour.items())
+        ]
+        return BoomResponse(code=0, data=points)
+
+    end = _parse_date(endDate) if endDate else date.today()
+    start = _parse_date(startDate) if startDate else end - timedelta(days=6)
     if end < start:
         start, end = end, start
     points = _energy_trend(session, device.id if device.id else -1, start, end)

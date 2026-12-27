@@ -29,6 +29,7 @@ from sqlmodel import Session, col, select
 
 from newboom.boom.schemas import BoomMessage, BoomResponse
 from newboom.database import get_session, run_write
+from newboom.dayboundary import request_rekey
 from newboom.model import PPI, Device, Sleep
 from newboom.storage import save_data_to_file
 from newboom.upload import (
@@ -36,6 +37,7 @@ from newboom.upload import (
     PPIUploadRequest,
     SleepRow,
     SleepUploadRequest,
+    clock_skew_guard,
     midnight_days_ago,
 )
 
@@ -70,11 +72,14 @@ def apply_ppi_upload(session: Session, req: PPIUploadRequest) -> None:
     """Upsert the device + PPI rows for one ppi upload, as one atomic commit.
 
     PPI inserts are upserts on ``(device_id, time)``, so re-applying an upload
-    (e.g. after a DB restore) neither duplicates nor loses rows.
+    (e.g. after a DB restore) neither duplicates nor loses rows. A backwards
+    clock jump or a late-sync burst rolls the minute-metric cursor back via
+    :func:`newboom.upload.clock_skew_guard` (cross-day doc §7).
     """
     device = _upsert_device(session, req.device, req.address, req.timezone)
-    for row in req.datas:
-        local_time = datetime.strptime(row.time, _TIME_FMT)
+    times = [datetime.strptime(row.time, _TIME_FMT) for row in req.datas]
+    clock_skew_guard(session, device.id or 0, times)
+    for row, local_time in zip(req.datas, times):
         stmt = (
             insert(PPI)
             .values(
@@ -109,6 +114,12 @@ def apply_sleep_upload(session: Session, req: SleepUploadRequest) -> None:
 
     Sleep inserts are upserts on ``(device_id, time)``, so re-applying an upload
     (e.g. after a DB restore) is idempotent.
+
+    After the commit the re-key watermark is rewound (cross-day doc §3): a newly
+    settled main sleep — or a corrected/edited record — means the minutes
+    processed under the provisional boundary must be re-keyed from the real wake
+    time, and the affected days' summaries recomputed. The worker's re-key stage
+    picks this up on its next cycle.
     """
     device = _upsert_device(session, req.device, req.address, req.timezone)
     for row in req.datas:
@@ -142,6 +153,7 @@ def apply_sleep_upload(session: Session, req: SleepUploadRequest) -> None:
         )
         session.execute(stmt)
     session.commit()
+    request_rekey(session, device.id or 0)
 
 
 # --- 10.1 上传心率数据（逐秒分期曲线 + 心率/血氧/PPI）---
