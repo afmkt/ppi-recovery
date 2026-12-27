@@ -6,6 +6,7 @@ and (d) refuse to start when no valid backup exists — so a corrupt db never
 serves bad data. See docs/db-recovery-runbook.md.
 """
 
+import errno
 import json
 import os
 import sqlite3
@@ -18,6 +19,7 @@ from sqlmodel import Session, SQLModel, select
 
 import newboom.database as db
 from newboom.database import (
+    DiskFullError,
     _integrity_ok,
     _newest_good_backup,
     _restore,
@@ -206,6 +208,60 @@ def test_ensure_db_integrity_disabled_is_noop(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_INTEGRITY_CHECK", "0")
     ensure_db_integrity()  # disabled: must not touch the corrupt db
     assert _integrity_ok(str(live)) is False
+
+
+def test_integrity_ok_raises_disk_full_on_enospc(tmp_path, monkeypatch):
+    # A full disk must never be misreported as corruption (2026-12-28
+    # incident): the check itself fails with ENOSPC, which says nothing about
+    # the db's soundness.
+    good = tmp_path / "good.db"
+    _make_good(good)
+
+    def _full_disk(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(sqlite3, "connect", _full_disk)
+    with pytest.raises(DiskFullError):
+        _integrity_ok(str(good))
+
+
+def test_is_disk_full_boundaries():
+    # ENOSPC errno and SQLite's SQLITE_FULL message mean "volume full"; a
+    # genuine I/O error or plain db error means "not sound" (corrupt path).
+    assert DiskFullError is not None  # exported for callers
+    assert db._is_disk_full(OSError(errno.ENOSPC, "No space left on device"))
+    assert db._is_disk_full(sqlite3.OperationalError("database or disk is full"))
+    assert not db._is_disk_full(sqlite3.OperationalError("disk I/O error"))
+    assert not db._is_disk_full(sqlite3.DatabaseError("file is not a database"))
+
+
+def test_ensure_db_integrity_disk_full_does_not_restore(tmp_path, monkeypatch):
+    # Healthy live db and a valid backup present, but the volume fills: the
+    # gate must abort with DiskFullError, never touching the db or the backup
+    # (a restore would write to the same full disk).
+    bdir = tmp_path / "backups"
+    bdir.mkdir()
+    _make_good(bdir / "good.bak")
+    live = tmp_path / "live.db"
+    _make_good(live)
+    before = live.read_bytes()
+    monkeypatch.setattr(db, "engine", create_engine(f"sqlite:///{live}"))
+    monkeypatch.setenv("BACKUP_DIR", str(bdir))
+
+    def _full_disk(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    real_connect = sqlite3.connect
+    sqlite3.connect = _full_disk
+    try:
+        with pytest.raises(DiskFullError):
+            ensure_db_integrity()
+    finally:
+        sqlite3.connect = real_connect
+
+    assert live.read_bytes() == before  # untouched: no restore attempted
+    assert not (tmp_path / "live.db.restore-tmp").exists()
+    assert _integrity_ok(str(live)) is True  # still sound once connect works
 
 
 def test_reingest_applies_post_backup_uploads(tmp_path):

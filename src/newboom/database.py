@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import glob
 import logging
 import os
@@ -141,6 +142,33 @@ def run_write(
 #
 # A corrupt db with no valid backup is fatal: the gate raises so the app refuses
 # to serve bad data instead of silently failing on the first query.
+#
+# A FULL disk is not corruption: the check itself can't run when the volume has
+# no space (WAL/shm sidecars, temp files), and restoring a backup would write to
+# the same full disk. That case raises DiskFullError instead of taking the
+# backup path — see _is_disk_full below.
+
+class DiskFullError(RuntimeError):
+    """The volume holding the db is full — distinct from "the db is corrupt".
+
+    Raised by the integrity gate when a check fails on ENOSPC / SQLITE_FULL.
+    Restoring a backup cannot help (the restore writes to the same full
+    volume), so the gate aborts with this instead of the corrupt-db message.
+    """
+
+
+def _is_disk_full(exc: BaseException) -> bool:
+    """True iff *exc* signals a full volume, not database damage.
+
+    Matches the OS-level ENOSPC errno and SQLite's SQLITE_FULL message. A
+    genuine I/O error ("disk I/O error") is deliberately NOT matched: it can
+    mean real device/file damage, which belongs on the corrupt path.
+    """
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOSPC:
+        return True
+    msg = str(exc).lower()
+    return "no space left on device" in msg or "database or disk is full" in msg
+
 
 def _integrity_ok(db_path: str, mode: str = "quick") -> bool:
     """True iff ``db_path`` is a sound SQLite database. Any failure → False.
@@ -149,6 +177,8 @@ def _integrity_ok(db_path: str, mode: str = "quick") -> bool:
     on a possibly-corrupt file) and runs the requested check. ``quick_check``
     catches the page/btree damage that actually happens and can't false-positive
     on content; ``integrity_check`` additionally verifies rows / foreign keys.
+
+    Raises DiskFullError when the failure is a full volume rather than damage.
     """
     import sqlite3
 
@@ -159,7 +189,17 @@ def _integrity_ok(db_path: str, mode: str = "quick") -> bool:
             row = con.execute(pragma).fetchone()
         finally:
             con.close()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
+        # A full volume is not corruption: the check itself could not run, and
+        # a restore would write to the same full disk. Fail loudly with the
+        # real cause instead of chasing backups for a healthy db (2026-12-28:
+        # ENOSPC here was misread as "corrupt + no valid backup").
+        if _is_disk_full(exc):
+            raise DiskFullError(
+                f"cannot integrity-check {db_path}: the volume is full ({exc}); "
+                "this is NOT database corruption — a restore would write to the "
+                "same full disk. Free space, then restart."
+            ) from exc
         # A corrupt file, an unreadable path, or a failed check all mean "not
         # sound"; degrade to False so the gate can restore rather than crash
         # startup. Truly unexpected errors (not file/db errors) propagate so a
