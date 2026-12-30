@@ -82,8 +82,15 @@ def night_key(dt: datetime, night_start_hour: int = NIGHT_START_HOUR) -> date:
 # ---------------------------------------------------------------------------
 # Energy store dynamics (boom.calculation.md §8)
 # ---------------------------------------------------------------------------
-SIGMOID_M = 125.0  # Sigmoid midpoint m
-SIGMOID_S = 45.0  # Sigmoid scale s
+# Sigmoid constants: recalibrated for the continuous pressure trajectory P(t)
+# (cross-day doc §4). The §8 values (m=125, s=45) were calibrated for the
+# day-cumulative totalLoad (which reaches ~100-300/day); the decaying pressure
+# state P(t) saturates ~10x lower (~10-100 on a normal-to-active day), so
+# keeping them left P deep in the sigmoid's flat lower tail — sigmoid(P) ≈ 0.05-0.15
+# and energy never drained (stuck ~95-100 all day). _sigmoid() normalizes S(0)=0
+# so the zero-load rule still holds.
+SIGMOID_M = 30.0  # Sigmoid midpoint m
+SIGMOID_S = 20.0  # Sigmoid scale s
 ENERGY_K = 0.5  # Consumption coefficient k
 TAU_BASE = 1.5  # Recovery time constant (hours) when F_d >= F_avg - F_std
 TAU_LOW = 3.0  # Recovery time constant (hours) when F_d < F_avg - F_std

@@ -234,29 +234,39 @@ def _sleep_metric_points(
     bed, wake = window
 
     if metric == "heartRate":
+        # Select by [bed, wake) timestamp overlap — never by the night_date
+        # bucket (audit H2): under load-day keying the night's minutes are
+        # keyed to the PREVIOUS load day (bed→wake spans the wake boundary),
+        # so equality on the wake-date night key reaches none of them and the
+        # sleep-page curve came back empty for every normal night. The oxygen
+        # branch below selects the same way over raw PPI.
         mrows = session.exec(
             select(MinuteMetric)
             .where(MinuteMetric.device_id == device_id)
-            .where(MinuteMetric.night_date == night)
+            .where(col(MinuteMetric.timestamp) >= bed)
+            .where(col(MinuteMetric.timestamp) < wake)
             .order_by(col(MinuteMetric.timestamp).asc())
         ).all()
         return [
             TimePoint(time=m.timestamp.strftime("%H:%M"), value=round(m.heart_rate))
             for m in mrows
-            if bed <= m.timestamp < wake
         ]
 
     if metric == "oxygen":
+        # Bounded to the night's [bed, wake): the unbounded scan materialized
+        # every spo2>0 PPI row of the device per request (~1M rows on a live
+        # device — audit M7). The endpoint already knows the window.
         rows = session.exec(
             select(PPI)
             .where(PPI.device_id == device_id)
             .where(col(PPI.spo2) > 0)
+            .where(col(PPI.time) >= bed)
+            .where(col(PPI.time) < wake)
             .order_by(col(PPI.time).asc())
         ).all()
         return [
             TimePoint(time=p.time.strftime("%H:%M"), value=round(p.spo2 / 10))
             for p in rows
-            if bed <= p.time < wake
         ]
 
     return []
@@ -368,7 +378,13 @@ async def get_sleep_status(
     """
     device = session.exec(select(Device).where(Device.mac == address)).first()
     if device is None:
-        return BoomResponse(code=0, data=SleepStatusData())
+        # Audit M6: the zeroed default claimed sleepStatus="settled" /
+        # stale=False for a device that does not exist, while every sibling
+        # card endpoint marks this branch stale=True. No data is "no_data",
+        # never "settled".
+        return BoomResponse(
+            code=0, data=SleepStatusData(sleepStatus="no_data", stale=True)
+        )
 
     device_id = device.id if device.id is not None else -1
     resolved = resolve_target(session, device_id, date)

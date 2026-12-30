@@ -29,9 +29,10 @@ def clock_skew_guard(session: Session, device_id: int, times: list[datetime]) ->
     """Cross-day doc §7: 「用户跨时区旅行、修改手机时间，不能造成数据重复、丢失或
     重复重置」+ late-sync recovery.
 
-    Two cases, one mechanism — roll the ``MINUTE_METRIC`` cursor back so the
-    re-covered range is reprocessed (the per-minute stage upserts by timestamp,
-    so reprocessing neither duplicates nor loses rows):
+    Two cases, one mechanism — roll the event-time cursors (``MINUTE_METRIC``,
+    ``SPORT_SESSION``) back so the re-covered range is reprocessed (the
+    per-minute stage upserts by timestamp, so reprocessing neither duplicates
+    nor loses rows):
 
     * **Clock jump backwards** (incoming PPI older than the device's newest PPI
       by more than ``CLOCK_SKEW_TOLERANCE_S``): without the rollback the cursor
@@ -62,16 +63,22 @@ def clock_skew_guard(session: Session, device_id: int, times: list[datetime]) ->
         min_t,
         latest,
     )
-    progress = session.exec(
-        select(Progress)
-        .where(Progress.device_id == device_id)
-        .where(Progress.task == Task.MINUTE_METRIC)
-    ).first()
-    if progress is not None and (
-        progress.end_time is None or min_t - timedelta(seconds=1) < progress.end_time
-    ):
-        progress.end_time = min_t - timedelta(seconds=1)
-        session.add(progress)
+    # Both event-time cursors must move back together: MINUTE_METRIC
+    # (re-bucket + continuous energy trajectory) and SPORT_SESSION — sessions
+    # in the re-covered range would otherwise never be detected, since that
+    # cursor only ever moves forward (audit M3).
+    for task in (Task.MINUTE_METRIC, Task.SPORT_SESSION):
+        progress = session.exec(
+            select(Progress)
+            .where(Progress.device_id == device_id)
+            .where(Progress.task == task)
+        ).first()
+        if progress is not None and (
+            progress.end_time is None
+            or min_t - timedelta(seconds=1) < progress.end_time
+        ):
+            progress.end_time = min_t - timedelta(seconds=1)
+            session.add(progress)
 
 
 router = APIRouter()

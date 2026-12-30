@@ -71,6 +71,11 @@ calendarDate/fallbackHour），App 可据此在 0 点后正确标注「日历日
   `energy_end_f` = 当日最后有效分钟的连续能量快照；`energy_start_e` = 日初快照
   （仅供 §4.1 充/耗能展示）。`recover_start_energy` 保留为遗留函数（迁移工具用）。
   测试：`test_minute_metric_energy_is_continuous_across_midnight`。
+- **sigmoid 参数按 P(t) 重新标定**：§8 的 m=125、s=45 是为「按日累计 totalLoad」（每天
+  ~100–300）标定的；连续衰减压力 P(t) 在普通活跃日仅 ~10–100，沿用旧参数会让 P 落在
+  sigmoid 平坦下尾（sigmoid(P)≈0.05–0.15），储能全天几乎不下降（卡在 ~95–100）。
+  现改为 m=30、s=20，并在 `_sigmoid` 内归一化使 S(0)=0（零负荷规则对任意 P 成立）。
+  测试：`test_energy_drains_under_sustained_intraday_load`。
 - **超量恢复黄金窗口**：不再硬编码「次日 10:00 – 14:00」，`_supercomp_text(atl, ctl, tsb)`
   按训练负荷状态计算（TSB=ATL−CTL，正=疲劳；CTL≥30 且 TSB≤−10 → 窗口开启），每日
   finalize 时刷新。阈值为工程默认，待产品规格细化。

@@ -18,6 +18,7 @@ from newboom.config import (
     DEFAULT_HR_REST,
     ENERGY_CEIL,
     ENERGY_FLOOR,
+    ENERGY_K,
     FIRST_ENERGY,
     HR_MAX_FROM_AGE,
     LOAD_THRESHOLD_FRAC,
@@ -73,11 +74,26 @@ from newboom.model import (
 # --- HELPER FUNCTIONS ---
 
 
-def _sigmoid(total_load: float) -> float:
-    """S_(d,t): load-pressure sigmoid (0 when there is no load)."""
-    if total_load == 0:
+# Normalization anchors for the pressure-domain sigmoid: the raw logistic σ(P)
+# is re-centered so S(0) = 0 (the zero-load rule: no confirmed load deducts
+# nothing) and the 0→1 span maps onto the range P(t) actually occupies.
+_SIGMOID_AT_ZERO = 1.0 / (1.0 + math.exp(SIGMOID_M / SIGMOID_S))  # σ(0)
+_SIGMOID_SPAN = 1.0 - _SIGMOID_AT_ZERO
+
+
+def _sigmoid(pressure: float) -> float:
+    """S(P): normalized load-pressure sigmoid — 0 at zero pressure, →1 as P grows.
+
+    Recalibrated for the continuous pressure trajectory (cross-day doc §4): the
+    §8 calibration (m=125, s=45) targeted the day-cumulative totalLoad and left
+    the decaying P(t) (~10-100 on a normal-to-active day) in the flat lower
+    tail, so energy never drained. Normalizing at S(0)=0 keeps the zero-load
+    rule for any P, not just exactly-zero P.
+    """
+    if pressure == 0:
         return 0.0
-    return 1.0 / (1.0 + math.exp(-(total_load - SIGMOID_M) / SIGMOID_S))
+    sigma = 1.0 / (1.0 + math.exp(-(pressure - SIGMOID_M) / SIGMOID_S))
+    return (sigma - _SIGMOID_AT_ZERO) / _SIGMOID_SPAN
 
 
 def _today_local(device: Device | None) -> date:
@@ -967,11 +983,16 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
                         .order_by(col(WindowMetric.window_start).asc())
                     ).all()
                 )
-        if not night_windows:
-            # No settled night (or no overlapping windows): fall back to the
-            # night_date bucket — best effort for legacy devices without sleep
-            # uploads. A day with neither a record nor any window has no data:
-            # no summary row is created (the pipeline retries later days).
+        if not night_windows and sleep_record is None:
+            # No settled night: fall back to the night_date bucket — best
+            # effort for legacy devices without sleep uploads. A settled night
+            # is scored by [bed, wake) overlap ONLY (§5): its bucket holds the
+            # wake day's *daytime* windows, not the night's, so falling back
+            # to the bucket when the overlap merely lags would score the wrong
+            # period (audit L5) — that case proceeds with no sleep metrics and
+            # recomputes once the windows land. A day with neither a record
+            # nor any window has no data: no summary row is created (the
+            # pipeline retries later days).
             night_windows = list(
                 session.exec(
                     select(WindowMetric)
@@ -980,7 +1001,7 @@ def process_daily_summary(device_id: int, target_date: date) -> DailySummary | N
                     .order_by(col(WindowMetric.window_start).asc())
                 ).all()
             )
-            if not night_windows and sleep_record is None:
+            if not night_windows:
                 return None
 
         # The load-day PPI range [wake/fallback boundary, next boundary) (§2).
@@ -1221,7 +1242,7 @@ def _build_minute_metric(
     pressure = pressure * math.exp(-max(dt_s, 0.0) / (TAU_BASE * 3600.0)) + delta
     f_dt = max(
         ENERGY_FLOOR,
-        min(ENERGY_CEIL, FIRST_ENERGY - 0.5 * t_d * _sigmoid(pressure)),
+        min(ENERGY_CEIL, FIRST_ENERGY - ENERGY_K * t_d * _sigmoid(pressure)),
     )
     total_energy = round(100 * max(0.0, min(1.0, f_dt)))
     metric = MinuteMetric(
@@ -1406,15 +1427,26 @@ def process_minute_metric(device_id: int) -> int:
             ).all()
             for r in rows:
                 existing_by_ts[r.timestamp] = r
-                last_by_day[day] = r
+                # Seed ONLY from rows stored before the batch window: on a
+                # cursor rollback (clock-skew guard) or a rekey overlap, the
+                # day's newest row can sit inside or after the re-covered
+                # buckets — seeding from it would double-count the day's
+                # cumulative load on the upsert (audit H1).
+                if r.timestamp < t0:
+                    last_by_day[day] = r
 
         # 3b. Continuous energy trajectory seed (cross-day doc §4): P evolves
         #     from the last stored minute's pressure — one trajectory across ALL
         #     day boundaries, never reset. No stored pressure yet → P starts 0.
+        #     Bounded to rows before the batch window (audit H1): on a cursor
+        #     rollback the newest row can sit after the re-covered buckets, and
+        #     seeding from a future minute would inflate the whole window (its
+        #     negative dt_s clamps to 0 — no decay — from an endpoint state).
         last_p = session.exec(
             select(MinuteMetric)
             .where(MinuteMetric.device_id == device_id)
             .where(col(MinuteMetric.energy_pressure).isnot(None))
+            .where(col(MinuteMetric.timestamp) < t0)
             .order_by(col(MinuteMetric.timestamp).desc())
             .limit(1)
         ).first()
@@ -1446,7 +1478,15 @@ def process_minute_metric(device_id: int) -> int:
                     else 1.0
                 )
             else:
-                _, hr_max = _hr_params(device, [])
+                # Chain hr_max from the most recent closed day's summary (the
+                # day's own summary does not exist yet); the age-based default
+                # is the last resort. ``latest_summary`` is already in scope
+                # for the hr_rest fallback above — sampling it here keeps the
+                # load ratio consistent with the rest of the day's minutes
+                # once the day's summary lands (audit M2).
+                _, hr_max = _hr_params(
+                    device, [latest_summary] if latest_summary is not None else []
+                )
                 t_d = 1.0
 
             dt_s = (
@@ -2007,9 +2047,15 @@ def finalize_daily_summaries(device_id: int) -> int:
                 .where(MinuteMetric.device_id == device_id)
                 .where(MinuteMetric.night_date == day)
             ).first()
-            stale = s.total_load is None or (
-                last_ts is not None and s.last_valid_energy_ts != last_ts
-            )
+            if last_ts is None:
+                # No minutes: the day can only be flagged incomplete — once.
+                # Re-finalizing an already-flagged day every cycle kept it
+                # "stale" forever (total_load stays None), churning the whole
+                # later-day finalize chain on every worker pass (audit L1).
+                # When minutes do arrive, the branch below picks the day up.
+                stale = not s.energy_incomplete
+            else:
+                stale = s.total_load is None or s.last_valid_energy_ts != last_ts
             if stale:
                 _finalize_one_day(device_id, day)
                 count += 1
@@ -2188,7 +2234,11 @@ def rekey_minutes(
                     else 1.0
                 )
             else:
-                _, hr_max = _hr_params(device, [])
+                # Chain hr_max from the most recent closed day's summary (same
+                # rule as the incremental minute path — audit M2).
+                _, hr_max = _hr_params(
+                    device, [latest_summary] if latest_summary is not None else []
+                )
                 t_d = 1.0
 
             dt_s = (
@@ -2350,6 +2400,22 @@ def process_sport_sessions(device_id: int) -> int:
         )
         window_start = max(window_start, max_ts - timedelta(days=30))
         window_end = max_ts + timedelta(minutes=1)
+        # Extend the window backwards over any session reaching into it
+        # (end >= window_start): an in-progress ride must be re-detected as ONE
+        # contiguous span from its true start, never as a new fragment per
+        # cycle (§6: one ride = one record). Without this the cursor's window
+        # starts mid-ride, the ride's earlier half is never seen again, and
+        # every cycle with >= SPORT_SESSION_MIN_MIN new exercise minutes
+        # appends another overlapping fragment while the original survives
+        # (its start is outside the delete window) — audit H3.
+        touching = session.exec(
+            select(SportSession)
+            .where(SportSession.device_id == device_id)
+            .where(col(SportSession.end) >= window_start)
+            .order_by(col(SportSession.start).asc())
+        ).all()
+        if touching and touching[0].start < window_start:
+            window_start = max(touching[0].start, max_ts - timedelta(days=30))
 
         rows = session.exec(
             select(MinuteMetric)
@@ -2360,12 +2426,15 @@ def process_sport_sessions(device_id: int) -> int:
         ).all()
         detected = _detect_sessions(rows)
 
-        # Replace sessions overlapping the re-detected window; keep older ones.
+        # Replace sessions OVERLAPPING the re-detected window — not just those
+        # starting inside it: a session in progress when the cursor advanced
+        # starts before window_start and must be replaced by the full-span
+        # re-detection, or it survives alongside its own fragments (audit H3).
         old = session.exec(
             select(SportSession)
             .where(SportSession.device_id == device_id)
-            .where(col(SportSession.start) >= window_start)
             .where(col(SportSession.start) < window_end)
+            .where(col(SportSession.end) >= window_start)
         ).all()
         for s in old:
             session.delete(s)

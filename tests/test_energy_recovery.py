@@ -224,3 +224,80 @@ def test_minute_metric_first_night_defaults_to_first_energy():
         ).first()
         assert first is not None
         assert first.total_energy == 100  # E_1 = FIRST_ENERGY, the true first day
+
+
+def test_energy_drains_under_sustained_intraday_load():
+    """Regression: sigmoid recalibrated for the pressure domain (cross-day §4).
+
+    The continuous model first shipped with §8's cumulative-load calibration
+    (m=125, s=45). The decaying pressure P(t) saturates ~10x lower than a
+    day's cumulative load, so a normal active day sat in the sigmoid's flat
+    lower tail (sigmoid(P) ≈ 0.05-0.15) and energy never dropped — stuck
+    ~95-100 all day. Under the recalibrated constants a sustained active
+    morning must visibly drain the store, and rest must climb it back.
+    """
+    with Session(engine) as s:
+        did = _make_device(s, "ER:00:00:00:00:08")
+        # 08:00-09:59: sustained S1-zone activity (hr=90, ~0.51 load/min;
+        # age-30 device → hr_max 190, threshold 118.5bpm). P climbs toward
+        # its ~34 steady state over the two hours.
+        base = datetime(2026, 11, 15, 8, 0)
+        for m in range(120):
+            s.add(
+                PPI(
+                    device_id=did,
+                    time=base + timedelta(minutes=m),
+                    hr=90,
+                    spo2=950,
+                    ppi=700,
+                    activity=ActivityState.HIGH_ACTIVITY,
+                )
+            )
+        s.commit()
+
+    process_minute_metric(did)
+
+    with Session(engine) as s:
+        active_rows = s.exec(
+            select(MinuteMetric)
+            .where(MinuteMetric.device_id == did)
+            .order_by(MinuteMetric.timestamp.asc())
+        ).all()
+        first, active_end = active_rows[0], active_rows[-1]
+        # Zero load so far → the zero-load rule holds the first minute at E_1.
+        assert first.total_energy == 100
+        # A sustained active morning must drain the store (≥10 points),
+        # not sit flat near the top.
+        active_energy = active_end.total_energy
+        assert active_energy <= first.total_energy - 10
+
+        # Then two hours of rest (hr=50 < the 60bpm rest default → zero load):
+        # P decays and energy climbs back, gradually.
+        rest_base = datetime(2026, 11, 15, 10, 0)
+        for m in range(120):
+            s.add(
+                PPI(
+                    device_id=did,
+                    time=rest_base + timedelta(minutes=m),
+                    hr=50,
+                    spo2=950,
+                    ppi=700,
+                    activity=ActivityState.RELAXED,
+                )
+            )
+        s.commit()
+
+    process_minute_metric(did)
+
+    with Session(engine) as s:
+        rest_rows = s.exec(
+            select(MinuteMetric)
+            .where(MinuteMetric.device_id == did)
+            .where(MinuteMetric.timestamp >= datetime(2026, 11, 15, 10, 0))
+            .order_by(MinuteMetric.timestamp.asc())
+        ).all()
+        assert len(rest_rows) == 120
+        rest_end = rest_rows[-1]
+        assert rest_end.total_energy > active_energy + 10
+        for a, b in zip(rest_rows, rest_rows[1:]):
+            assert b.total_energy - a.total_energy <= 2, "recovery must be gradual"

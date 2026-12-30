@@ -12,8 +12,10 @@ DailySummary) returned all zeros despite the device having plenty of data.
 from datetime import date, datetime, timedelta
 
 import numpy as np
+import pytest
 from sqlmodel import Session, select
 
+import newboom.boom_compute as boom_compute
 from newboom.boom_compute import _today_local, process_daily_summary_pipeline
 from newboom.database import engine
 from newboom.model import (
@@ -55,6 +57,27 @@ def _make_device(session: Session, mac: str) -> int:
     session.commit()
     session.refresh(dev)
     return int(dev.id)
+
+
+@pytest.fixture(autouse=True)
+def _pin_afternoon_clock(monkeypatch):
+    """Pin the worker's wall clock to 14:00 local for the duration of a test.
+
+    The load-day axis folds 00:00–07:59 back into the previous day (cross-day
+    doc §1), so a suite run between local midnight and 08:00 would see the
+    calendar "today" as *yesterday's* load day: the closed-day loop would not
+    run and these calendar-framed cursor assertions would fail for reasons
+    unrelated to the behaviour under test. 14:00 keeps load day == calendar
+    today whenever the suite runs.
+    """
+    fixed = datetime.now().replace(hour=14, minute=0, second=0, microsecond=0)
+
+    class _FixedNow(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+
+    monkeypatch.setattr(boom_compute, "datetime", _FixedNow)
 
 
 def test_open_day_recomputed_when_cursor_at_today():

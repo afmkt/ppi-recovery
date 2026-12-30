@@ -24,6 +24,7 @@ from sqlmodel import Session, col, select
 
 from newboom.boom.schemas import BoomResponse
 from newboom.database import get_session
+from newboom.dayboundary import resolve_load_day
 from newboom.model import Device, SportSession
 
 router = APIRouter(tags=["运动记录"])
@@ -40,6 +41,25 @@ class SportSessionData(BaseModel):
         default=False,
         description="True 当记录跨越日历日/负荷日边界（仍为一条完整记录，cross-day doc §6）",
     )
+
+
+def _crosses_load_or_calendar_day(
+    session: Session, device: Device, s: SportSession
+) -> bool:
+    """True when the record spans a calendar-day OR load-day boundary
+    (SportSessionData.crossDay description, cross-day doc §6). The load-day
+    check resolves both moments against the wake-anchored axis: a 05:00–09:00
+    ride on a day whose wake boundary is 06:30 crosses the load-day boundary
+    while staying inside one calendar day (audit L11) — the calendar-only
+    comparison under-reported exactly that case.
+    """
+    last = s.end - timedelta(minutes=1)
+    if s.start.date() != last.date():
+        return True
+    return resolve_load_day(session, device, s.start).day != resolve_load_day(
+        session, device, last
+    ).day
+
 
 
 def _parse_date(value: str) -> date:
@@ -87,7 +107,7 @@ async def get_sport_sessions(
                 totalLoad=round(s.total_load, 1),
                 totalTss=round(s.total_tss, 1),
                 peakHr=round(s.peak_hr) if s.peak_hr is not None else None,
-                crossDay=s.start.date() != (s.end - timedelta(minutes=1)).date(),
+                crossDay=_crosses_load_or_calendar_day(session, device, s),
             )
             for s in rows
         ],

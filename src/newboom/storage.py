@@ -36,8 +36,17 @@ def save_data_to_file(data: dict, data_type: str, device: str) -> str:
 def load_data_from_file(filename: str) -> dict:
     """
     Load data from a JSON file in the storage directory.
+
+    Path-confined to STORAGE_PATH: an absolute path replaces the base entirely
+    (pathlib semantics) and ``..`` segments escape it, so the
+    ``GET /api/upload/file/{file_path:path}`` endpoint would otherwise read
+    arbitrary JSON-parseable files anywhere on disk (audit L8). Both forms are
+    rejected here.
     """
-    filepath = STORAGE_PATH / filename
+    base = STORAGE_PATH.resolve()
+    filepath = (STORAGE_PATH / filename).resolve()
+    if not filepath.is_relative_to(base):
+        raise ValueError(f"Path escapes the storage directory: {filename}")
     if not filepath.exists():
         raise FileNotFoundError(f"No such file: {filepath}")
 

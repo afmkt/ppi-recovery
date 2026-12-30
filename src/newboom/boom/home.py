@@ -42,6 +42,11 @@ class GoData(StaleFields):
     healthStatus: HealthStatus = Field(default_factory=lambda d: HealthStatus(**d))
     boomGoText: str = Field(default="", description="BOOM GO 模块文案")
     energyPercentage: int = Field(default=0, description="储能环形图百分比 0-100")
+    energyIncomplete: bool = Field(
+        default=False,
+        description="True 当日能量无法定稿（无有效分钟数据，环形图非真实值）——与 "
+        "/energy_status 的 energyIncomplete 同源，首页与详情页一致（audit L2）",
+    )
     healthCardValues: HealthCardValues = Field(
         default_factory=lambda d: HealthCardValues(**d)
     )
@@ -179,6 +184,7 @@ async def get_home(
             asOf=as_of,
             stale=stale,
             energyPercentage=_energy_percentage(session, device_id, summary),
+            energyIncomplete=bool(summary.energy_incomplete),
             healthCardValues=HealthCardValues(
                 heartRate=_latest_heart_rate(session, device_id),
                 restingHeartRate=rhr,
